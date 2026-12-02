@@ -40,6 +40,15 @@ something's actually wrong": same report, two outputs, two policies, zero code.
 further: the output runs only if some (unsuppressed) finding is at least that
 severe. SUSPECTED findings sort below INFO and never qualify.
 
+A report whose AI analysis **failed** (every configured model failed, so it
+has statistics only) is delivered by every output regardless of `RUN_WHEN` statuses and
+`MIN_SEVERITY`, with `ANALYSIS FAILED` in the email subject, so a missing analysis
+is never silent. Only `RUN_WHEN=NEVER` stops it. AI switched off on purpose
+(`DAWNPATROL_AI_ENABLED=false`) is not a failure.
+The check is the first thing `Output.should_run` does after `NEVER`, driven by
+`Report.analysis_failed`, which the runner sets only when AI was enabled and no
+model produced an analysis.
+
 ## Two things every output must get right
 
 **Never raise.** An output that throws is a run that otherwise succeeded getting logged

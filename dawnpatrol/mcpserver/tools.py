@@ -280,6 +280,25 @@ class ToolContext:
                 "note": "Follow it with get_run_progress; read the result with "
                         "get_report once its state is finished."}
 
+    def reanalyze_run(self, run_id: str, send_email: bool = False,
+                      requested_by: str = "mcp") -> dict[str, Any]:
+        run_id = (run_id or "").strip()
+        if not run_id:
+            return {"error": "run_id is required"}
+        if self.start_run is None:
+            return {"error": "background runs are not available in this process; use "
+                             "the dawnpatrol reanalyze command"}
+        if not any(r["run_id"] == run_id for r in self.store.recent_runs(500)):
+            return {"error": f"no run {run_id!r}; list_reports shows the run ids"}
+        started, busy = self.start_run(reanalyze=run_id, send_email=send_email,
+                                       trigger=requested_by if requested_by in ("mcp", "web")
+                                       else "mcp")
+        if busy:
+            return {"error": busy, "progress": self.get_run_progress()}
+        return {"started": True, "run_id": started, "send_email": send_email,
+                "note": "The analysis runs again over this run's stored data and replaces "
+                        "its report; follow it with get_run_progress."}
+
     def get_run_progress(self) -> dict[str, Any]:
         from ..progress import read_progress
         return read_progress(self.settings.data_dir)

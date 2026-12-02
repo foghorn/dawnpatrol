@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -37,6 +38,11 @@ class HarnessResult:
     #: The run's cost ceiling stopped the model. Not a provider failure, so it
     #: never triggers a fallback - that would only spend more.
     budget_exceeded: bool = False
+    #: The model got as far as submitting but its analysis never passed the
+    #: format check: its last attempt and the problems with it. The runner hands
+    #: these to the next model to reformat instead of re-running the analysis.
+    rejected_submission: dict[str, Any] | None = None
+    format_problems: list[str] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
@@ -218,6 +224,9 @@ class Harness:
 
         if not run.ok:
             result.error = run.error or "provider returned no analysis"
+            if toolbox.last_rejected is not None:
+                result.rejected_submission = toolbox.last_rejected
+                result.format_problems = toolbox.last_problems
             return result
 
         # A cache that never reads is a silent multiplier on cost.
@@ -227,6 +236,55 @@ class Harness:
                 "nothing volatile precedes the cache breakpoint"
             )
 
+        result.analysis = run.analysis
+        return result
+
+    def reformat(self, *, ctx: RunContext, signals: list[Signal], baseline: Baseline,
+                 attempt: dict[str, Any], problems: list[str], author: str) -> HarnessResult:
+        """Have this model submit another model's analysis in the correct format.
+
+        No investigation: the model gets only the submit tool, a short prompt
+        and the rejected attempt, and its submission goes through the same
+        format check (with corrections) and later the same adjudication, so a
+        finding still has to cite real signals or events of this run.
+        """
+        result = HarnessResult()
+        ok, reason = self.provider.available()
+        if not ok:
+            result.error = f"provider {self.provider.name} unavailable: {reason}"
+            return result
+        toolbox = ToolBox(store=self.store, query=EventQuery(self.store, ctx.run_id),
+                          profile=self.profile, baseline=baseline, broker=self.broker,
+                          signals=signals, run_id=ctx.run_id, max_calls=0,
+                          devices=ctx.devices)
+        body = json.dumps(attempt, indent=1, ensure_ascii=False, default=str)
+        user_message = (
+            f"The analysis below was written by {author} and rejected for these "
+            f"format problems:\n" + "\n".join(f"- {p}" for p in problems[:15]) +
+            "\n\n<attempted_analysis>\n" + body + "\n</attempted_analysis>\n\n"
+            "Submit it now with submit_analysis, restructured into the required format "
+            "and otherwise unchanged."
+        )
+        budget = Budget(max_cost_usd=self.ai.max_cost_usd, max_turns=6, max_tool_calls=0)
+        log.info("asking %s (%s) to reformat the analysis %s wrote", self.provider.name,
+                 self.ai.model, author)
+        try:
+            run = self.provider.run_agent(
+                system_static=load_prompt("reformat"), system_context="",
+                user_message=user_message, tools=toolbox.submit_only(), max_turns=6,
+                on_turn=budget.check)
+        except BudgetExceeded as exc:
+            result.error = str(exc)
+            result.budget_exceeded = True
+            return result
+        except Exception as exc:  # noqa: BLE001
+            result.error = f"{type(exc).__name__}: {exc}"
+            return result
+        result.usage = run.usage
+        result.turns = run.turns
+        if not run.ok:
+            result.error = run.error or "reformatting produced no analysis"
+            return result
         result.analysis = run.analysis
         return result
 

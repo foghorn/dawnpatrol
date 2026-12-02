@@ -87,7 +87,9 @@ def render(report: Report) -> str:
     if report.report_url:
         a(kv("Web console", report.report_url, ""))
     if report.degraded:
-        a(kv("NOTE", "AI analysis unavailable - statistics only", ""))
+        a(kv("NOTE", ("AI ANALYSIS FAILED - statistics only. " + report.analysis_error)
+                     if report.analysis_failed else
+                     "AI analysis unavailable - statistics only", ""))
 
     # 1
     lines += heading(1, "Executive summary")
@@ -357,6 +359,11 @@ def _num(value: float | None) -> str:
 
 def subject_line(report: Report) -> str:
     """Plain ASCII subject. Stable shape so it can be filtered on."""
+    if report.analysis_failed:
+        return to_ascii(
+            f"[DawnPatrol] {report.site_name} - {report.generated_at.strftime('%Y-%m-%d')} "
+            f"- ANALYSIS FAILED - statistics only"
+        )[:150]
     return to_ascii(
         f"[DawnPatrol] {report.site_name} - {report.generated_at.strftime('%Y-%m-%d')} "
         f"- {report.status.value} - {report.finding_count} finding(s)"

@@ -45,6 +45,11 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="command")
 
     sub.add_parser("serve", help="run the scheduler loop (default)")
+    rea = sub.add_parser("reanalyze", help="run the AI analysis again for a stored run "
+                                           "(e.g. one whose analysis failed)")
+    rea.add_argument("run_id")
+    rea.add_argument("--email", action="store_true",
+                     help="also email the new report (default: files and console only)")
     sub.add_parser("web", help="run only the web console, against an MCP server "
                                "(DAWNPATROL_WEB_MCP_URL)")
 
@@ -153,6 +158,7 @@ def _dispatch(command: str, args: argparse.Namespace, settings: Settings) -> int
             "render": cmd_render, "suppress": cmd_suppress,
             "suppressions": cmd_suppressions, "unsuppress": cmd_unsuppress,
             "runs": cmd_runs, "canary": cmd_canary, "delete-run": cmd_delete_run,
+            "reanalyze": cmd_reanalyze,
         }
         handler = handlers.get(command)
         if handler is None:
@@ -182,16 +188,20 @@ def cmd_serve(settings, profile, store, args) -> int:
         finally:
             run_lock.release()
 
-    def start_run(**kwargs):
+    def start_run(reanalyze: str | None = None, **kwargs):
         """Start a run in a background thread (MCP start_analysis, the web
-        console). Takes the same lock, so it can't overlap any other run."""
+        console), or with ``reanalyze=<run_id>`` a re-analysis of a stored run.
+        Takes the same lock, so it can't overlap any other run."""
         if not run_lock.acquire(blocking=False):
             return None, busy_msg
-        run_id = new_run_id()
+        run_id = reanalyze or new_run_id()
 
         def work() -> None:
             try:
-                outcome = runner.run(fresh_run_id=run_id, **kwargs)
+                if reanalyze:
+                    outcome = runner.reanalyze(reanalyze, **kwargs)
+                else:
+                    outcome = runner.run(fresh_run_id=run_id, **kwargs)
                 if outcome.error:
                     log.error("run error: %s", outcome.error)
             except Exception:  # noqa: BLE001 - runner.run records its own failures
@@ -229,6 +239,24 @@ def cmd_serve(settings, profile, store, args) -> int:
                     "set DAWNPATROL_MCP_ENABLED=true (the console is not started)")
 
     return Scheduler(settings, job).serve()
+
+
+def cmd_reanalyze(settings, profile, store, args) -> int:
+    from .progress import read_progress
+    current = read_progress(settings.data_dir)
+    if current.get("state") == "running":
+        print(f"a run is in progress ({current.get('run_id')}, started by "
+              f"{current.get('trigger')}); try again when it finishes", file=sys.stderr)
+        return 1
+    outcome = Runner(settings, profile, store).reanalyze(args.run_id, send_email=args.email,
+                                                         trigger="cli")
+    if outcome.error:
+        log.error("re-analysis failed: %s", outcome.error)
+        return 1
+    r = outcome.report
+    print(f"{r.status.value}: {r.finding_count} finding(s), run {r.run_id} re-analysed"
+          + (" (analysis failed again; statistics only)" if r.degraded else ""))
+    return 0
 
 
 def cmd_web(settings) -> int:

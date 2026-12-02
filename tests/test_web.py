@@ -368,3 +368,16 @@ def test_cookies_are_secure_only_on_https_requests(world):
     assert "secure" in tunnel.headers["set-cookie"].lower()
     lan = TestClient(app).get("/")          # plain http on the LAN keeps working
     assert "secure" not in lan.headers["set-cookie"].lower()
+
+
+def test_failed_run_page_offers_a_reanalysis(world, store):
+    store.finish_run(RUN, degraded=True)
+    c = _client(world)
+    page = c.get(f"/runs/{RUN}").text
+    assert "Re-run analysis" in page and f"/runs/{RUN}/reanalyze" in page
+    token = c.cookies.get("dp_csrf")
+    assert c.post(f"/runs/{RUN}/reanalyze", data={}).status_code == 403
+    r = c.post(f"/runs/{RUN}/reanalyze", data={"csrf": token}, follow_redirects=False)
+    assert r.status_code == 303 and r.headers["location"] == "/runs"
+    (call,) = world["started"]
+    assert call["reanalyze"] == RUN and call["send_email"] is False and call["trigger"] == "web"

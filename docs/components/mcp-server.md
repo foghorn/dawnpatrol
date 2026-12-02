@@ -58,6 +58,7 @@ already in progress"` response.
 | `start_analysis` | `(sources=None, window_hours=None, send_email=False, requested_by="mcp")` | Start the same run in the background and return its `run_id` at once. Emails only when `send_email` is true. Busy if a run is already going. |
 | `get_run_progress` | `()` | The current or last run's state, stages with durations, model/tool call counts and recent log lines (from `<data_dir>/run-progress.json`). |
 | `get_finding` | `(run_id, finding_id)` | One finding from the JSON report with its backing signals and their evidence. |
+| `reanalyze_run` | `(run_id, send_email=False, requested_by="mcp")` | Run the analysis again for a stored run (e.g. one whose analysis failed), in the background, from that run's stored events, signals and statistics. Replaces its report and keeps the first version. Busy if a run is already going. |
 | `read_notebook`¹ | `(limit=500)` | Every note submitted so far, oldest first. |
 | `add_notebook_entry`¹ | `(text, author="")` | Submit a note that future runs will see alongside `profile.yml`. |
 | `delete_notebook_entry`¹ | `(entry_id)` | Permanently remove a note that's no longer relevant, by id (from `read_notebook`). |

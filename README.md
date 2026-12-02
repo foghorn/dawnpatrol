@@ -321,9 +321,12 @@ sent as JSON text instead of structured data (a common local-model habit, such
 as a `findings` list wrapped in quotes, sometimes missing its final bracket or
 with stray brackets or commas after it) is parsed first and used if it has the right shape. A
 model that gets the format wrong is told exactly what was wrong, shown the
-format, and asked to submit again, up to three times. If it is still wrong, the run
-falls back to the next model; if no model gets it right, you get the
-statistics-only report, never no report. A model that ends its turn without
+format, and asked to submit again, up to three times. If it is still wrong, its
+attempted analysis is handed to the next model in `DAWNPATROL_AI_FALLBACK`, which
+only reformats and submits it (it gets the attempt, the list of problems and the
+submit tool, nothing else); the investigation is not run again, and the report
+credits the model that wrote it. If no model manages, you get the statistics-only
+report, emailed as ANALYSIS FAILED, never no report. A model that ends its turn without
 submitting at all is reminded once to submit, and falls back the same way if it
 stops again. Weaker local models need this most.
 
@@ -370,8 +373,10 @@ DAWNPATROL_AI_LOCAL_CONTEXT_TOKENS=auto            # or the window in tokens, e.
 DAWNPATROL_AI_LOCAL_TOOL_RESULT_MAX_CHARS=8000     # default 20000
 ```
 
-`auto` asks an Ollama server for the model's `num_ctx` at the start of each run;
-other servers need the number. With it set:
+`auto` asks the server at the start of each run: first the model's entry in
+`/v1/models` (`context_length`, `max_model_len`, `meta.n_ctx`, ...; strata and
+Switchboard report it there), then Ollama's `num_ctx`. Servers that report neither
+need the number. With it set:
 
 - each call's reply budget is sized to the room actually left in the window,
   rather than always reserving the full `_MAX_TOKENS`;
@@ -559,6 +564,7 @@ dawnpatrol run --dry-run                # everything except delivery
 dawnpatrol run --ephemeral              # run for real, then delete this run's own trace
 dawnpatrol runs                         # recent run history
 dawnpatrol delete-run <run_id>          # delete one run's data and report files on demand
+dawnpatrol reanalyze <run_id> [--email] # run the AI analysis again for a stored run
 dawnpatrol canary                       # last detection self-test
 dawnpatrol hunt --domain x --days 180   # retrospective IOC search
 dawnpatrol hunt --ioc-file iocs.csv     # sweep history for a whole IoC list
@@ -575,6 +581,17 @@ dawnpatrol web                          # only the web console, pointed at an MC
 log, and the notebook. Set `DAWNPATROL_WEB_PUBLIC_URL` to its address and every
 emailed report links straight to its own page there, each finding to its
 evidence. See [docs/web-console.md](docs/web-console.md).
+
+**When an analysis fails.** If every model fails (a server down, a model that
+never sends its analysis in the right format), the run still produces a
+statistics-only report, emailed with `ANALYSIS FAILED` in the subject. Fix the
+cause, then re-run just the analysis for that run, from its own stored events,
+signals and statistics - nothing is collected again:
+`dawnpatrol reanalyze <run_id>`, the **Re-run analysis** button on the run's page in
+the web console, or the `reanalyze_run` MCP tool. The run keeps its id, its report
+is replaced (the first version is kept as `report-<run_id>.original.*`) and says it
+was re-analysed, and no email goes out unless you ask (`--email`). It works while
+the run's raw events are within `DAWNPATROL_RETENTION_RAW_DAYS`.
 
 **Following a run.** `docker logs -f dawnpatrol` shows each run's progress as it
 happens: every stage starting and finishing with its duration, each source and
@@ -617,6 +634,11 @@ defaults to daily, because silence is indistinguishable from a dead agent;
 webhooks default to `IMPORTANT`, because a channel that pings every morning gets
 muted. `DAWNPATROL_OUTPUT_<NAME>_MIN_SEVERITY=HIGH` additionally holds an output
 back unless a finding is at least that severe (suspected findings never count).
+A report whose AI analysis **failed** (every configured model failed, so it
+has statistics only) is delivered regardless of `RUN_WHEN` statuses and
+`MIN_SEVERITY`, with `ANALYSIS FAILED` in the email subject, so a missing analysis
+is never silent. Only `RUN_WHEN=NEVER` stops it. AI switched off on purpose
+(`DAWNPATROL_AI_ENABLED=false`) is not a failure.
 
 ---
 
@@ -647,6 +669,7 @@ to connect to directly:
 | `trigger_analysis` | Collect fresh data and run a full analysis now, optionally scoped to specific sources, **without emailing the result**. Real API spend, same pipeline a scheduled run would use. |
 | `start_analysis` / `get_run_progress` | The same, started in the background (email only if asked for), and its live progress: stages, model and tool calls, log lines. |
 | `get_finding` | One finding with the signals and evidence behind it. |
+| `reanalyze_run` | Run the analysis again for a stored run (e.g. one whose analysis failed), in the background, from its stored data. |
 | `read_notebook` / `add_notebook_entry` / `delete_notebook_entry` | Read, submit, and retract free-text notes that future runs see alongside `profile.yml` — a separate opt-in, see below. |
 
 This is a second door onto capabilities that already exist, not a new set of

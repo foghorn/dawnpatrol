@@ -82,6 +82,10 @@ class ToolBox:
         self.call_log: list[str] = []
         self.format_corrections = 0
         self.unwrapped_fields: list[str] = []
+        #: The model's last submission that failed the format check, and why -
+        #: handed to the next model to reformat if this one gives up.
+        self.last_rejected: dict[str, Any] | None = None
+        self.last_problems: list[str] = []
         self.stop_reminders = 0
 
     # ----- budget ----------------------------------------------------------- #
@@ -290,6 +294,10 @@ class ToolBox:
         return json.dumps({"query": label, "days": days, "rows": rows}, default=str)[:15000]
 
     # ----- spec assembly --------------------------------------------------------- #
+
+    def submit_only(self) -> list[ToolSpec]:
+        """Just the submit tool: for a model that only reformats another's analysis."""
+        return [t for t in self.specs() if t.name == SUBMIT_TOOL]
 
     def specs(self) -> list[ToolSpec]:
         tools = [
@@ -519,6 +527,9 @@ class ToolBox:
             log.warning("analysis sent %s as JSON text; parsed it before checking "
                         "the format", ", ".join(unwrapped[:5]))
         problems = analysis_problems(args)
+        if problems:
+            self.last_rejected = json.loads(json.dumps(args, default=str))
+            self.last_problems = list(problems)
         if not problems:
             log.info("analysis submitted and accepted: %d finding(s), %d recommended "
                      "action(s)", len(args.get("findings") or []),

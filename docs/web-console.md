@@ -15,6 +15,10 @@ An optional browser view of DawnPatrol:
   call counts, and the run's log, refreshed every two seconds. It also shows
   runs started by the schedule, by MCP, or with `docker exec ... dawnpatrol run`.
   The form is hidden while a run is going and comes back when it ends.
+- **Re-run analysis:** on every run's page (prominent when its analysis is
+  missing), a button that runs the AI analysis again over that run's stored
+  data and replaces its report. Email is off unless ticked. Progress shows on
+  the Runs page.
 - **Notebook:** every note, newest first, marked when it's within the set the
   next run reads, with a delete button. It only appears when the MCP server has
   the notebook enabled.
@@ -27,6 +31,7 @@ An optional browser view of DawnPatrol:
 | `/runs` | Runs: start a run, watch the current or last one (`/live` redirects here) |
 | `/runs/<run_id>` | A run's report |
 | `/runs/<run_id>/text` | The same report as plain text |
+| `/runs/<run_id>/reanalyze` (POST) | Re-run the analysis for that run |
 | `/runs/<run_id>/findings/<finding_id>` | One finding and its signals |
 | `/runs/<run_id>/events?src_ip=…` | That run's events, filtered by `src_ip`, `dst_ip`, `client_ip`, `domain`, `user`, `action`, `kind` or `dst_port` (newest 200) |
 | `/notebook` | Notebook (only when the MCP server has it enabled) |
@@ -55,6 +60,7 @@ Three MCP tools exist mainly for it, and work for any client:
 | `start_analysis(sources, window_hours, send_email)` | Starts a run in the background and returns its `run_id` at once. Only one run happens at a time. Email is off unless asked for. |
 | `get_run_progress()` | The current or last run: state, each stage's status and duration, model and tool call counts, the last 150 log lines. |
 | `get_finding(run_id, finding_id)` | One finding with its backing signals and their evidence. |
+| `reanalyze_run(run_id, send_email)` | Runs the analysis again for a stored run, in the background. |
 
 `get_events` also takes `run_id` (older runs, while raw retention keeps their
 events) and `user`.

@@ -316,6 +316,11 @@ class Runner:
                     self.store.remove_watch(removal.entity_type, removal.entity_value)
 
             report.ai_model = ai_used.model if ai_used and not report.degraded else ""
+            if analysis is None and self.settings.ai.enabled:
+                report.analysis_failed = True
+                report.analysis_error = next(
+                    (n for n in harness_notes if n.startswith("AI analysis did not complete")),
+                    "AI analysis did not complete")[:600]
             report.analysis_seconds = timings.get("investigate")
 
             if stop_after == "adjudicate":
@@ -482,6 +487,177 @@ class Runner:
         except Exception as exc:  # noqa: BLE001
             log.warning("IOC slice persistence failed: %s", exc)
 
+    # ----- re-analysis of a stored run --------------------------------------------- #
+
+    def reanalyze(self, run_id: str, *, send_email: bool = False,
+                  trigger: str = "cli") -> RunOutcome:
+        """Run the analysis again for a stored run, from that run's own stored
+        events, signals, statistics, source health and self-test results.
+
+        For a run whose AI analysis failed (or was poor): nothing is collected
+        again, so it works however long ago the run was, as long as its raw
+        events are within DAWNPATROL_RETENTION_RAW_DAYS. The run keeps its id;
+        its report files are rewritten (the first version is kept as
+        ``report-<id>.original.<ext>``), its database record is updated, and the
+        report says it was re-analysed. Email is sent only with ``send_email``.
+        """
+        outcome = RunOutcome(run_id=run_id)
+        tracker = RunProgress(self.settings.data_dir, run_id=run_id, trigger=f"reanalysis ({trigger})",
+                              send_email=send_email, redact=self.settings.secrets.redact)
+        with tracker:
+            try:
+                outcome = self._reanalyze(run_id, send_email=send_email)
+            except Exception as exc:  # noqa: BLE001 - reported, never raised
+                log.exception("re-analysis of %s failed", run_id)
+                outcome.error = f"{type(exc).__name__}: {exc}"
+            report = outcome.report
+            tracker.finish(status=report.status.value if report else None,
+                           findings=report.finding_count if report else None,
+                           error=outcome.error)
+        return outcome
+
+    def _reanalyze(self, run_id: str, *, send_email: bool) -> RunOutcome:
+        import json
+
+        from sqlalchemy import select
+
+        from . import schema as S
+        from .devices import DeviceDirectory
+        from .models import CanaryResult, Entity, EntityType, HealthState, Severity
+
+        outcome = RunOutcome(run_id=run_id)
+        with self.store.engine.connect() as conn:
+            run = conn.execute(select(S.runs).where(S.runs.c.run_id == run_id)).mappings().first()
+            if run is None:
+                outcome.error = f"no run {run_id!r}"
+                return outcome
+            metric_rows = conn.execute(select(S.metrics).where(S.metrics.c.run_id == run_id)).mappings().all()
+            health_rows = conn.execute(select(S.source_health).where(
+                S.source_health.c.run_id == run_id)).mappings().all()
+            canary_rows = conn.execute(select(S.canaries).where(S.canaries.c.run_id == run_id)).mappings().all()
+
+        def aware(dt: datetime) -> datetime:
+            return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
+
+        started = aware(run["started_at"])
+        window = Window(start=aware(run["window_start"]), end=aware(run["window_end"]))
+        query = EventQuery(self.store, run_id, exclude_sources={CANARY_SOURCE})
+        if not query.count():
+            outcome.error = (f"run {run_id} has no stored events left (raw retention is "
+                             f"{self.settings.retention.raw_days} days), so it can't be re-analysed")
+            return outcome
+
+        report_dir = self.settings.output_dir / started.strftime("%Y-%m-%d")
+        old_json = report_dir / f"report-{run_id}.json"
+        old = json.loads(old_json.read_text(encoding="utf-8")) if old_json.is_file() else {}
+        for path in report_dir.glob(f"report-{run_id}.*"):
+            if ".original." in path.name:
+                continue
+            keep = path.with_name(f"report-{run_id}.original{path.suffix}")
+            if not keep.exists():
+                keep.write_bytes(path.read_bytes())
+
+        devices = DeviceDirectory()
+        for d in old.get("devices") or []:
+            for src in d.get("sources") or ["report"]:
+                devices.update(d.get("ip") or "", source=src, role=(d.get("roles") or [""])[0],
+                               **{k: d.get(k) for k in ("hostname", "hardware", "os", "version",
+                                                        "status", "location", "mac",
+                                                        "uptime_seconds")})
+        ctx = RunContext(run_id=run_id, started_at=started, window=window,
+                         settings=self.settings, profile=self.profile, store=self.store,
+                         run_number=run["run_number"], devices=devices)
+        baseline = Baseline(self.store, run_id)
+        timings: dict[str, float] = {}
+
+        # Statistics keep the values recorded at the time; the database keeps no
+        # labels, so those come from re-running the analyzers over the same events.
+        with _timed(timings, "analyze"):
+            fresh, _signals, _notes = self._analyze(query, baseline)
+        labels = {m.key: m for m in fresh}
+        priors = {m.get("key"): m.get("prior") for m in old.get("metrics") or []}
+        metrics: list[Metric] = []
+        for r in metric_rows:
+            ref = labels.get(r["key"])
+            metrics.append(Metric(
+                key=r["key"], value=r["value_num"] if r["value_num"] is not None else r["value_text"],
+                section=r["section"] or "general", unit=r["unit"],
+                label=ref.label if ref else None,
+                prior=priors.get(r["key"], ref.prior if ref else None)))
+
+        # Signals as stored at the time: regenerating them now would lose the
+        # ones based on novelty, since that run's entities are no longer new.
+        signals: list[Signal] = []
+        for s in self.store.signals_for(run_id):
+            ents = []
+            for e in s.get("entities") or []:
+                try:
+                    ents.append(Entity(EntityType(e["type"]), e["value"], e.get("role", "")))
+                except (KeyError, ValueError):
+                    continue
+            signals.append(Signal(id=s["signal_id"], analyzer=s["analyzer"], title=s["title"] or "",
+                                  taxonomy=s["taxonomy"] or "",
+                                  severity_hint=Severity(int(s["severity_hint"] or 0)),
+                                  confidence=float(s["confidence"] or 0.5), entities=ents,
+                                  evidence=s.get("evidence") or {}))
+        health = [SourceHealth(
+            source=h["source"], state=HealthState(h["state"]), records=h["records"] or 0,
+            unique_records=h["unique_records"] or 0, reported_total=h["reported_total"],
+            span_hours=h["span_hours"] or 0.0, requested_hours=h["requested_hours"] or 0.0,
+            pages=h["pages"] or 0, notes=json.loads(h["notes_json"] or "[]"))
+            for h in health_rows]
+        canaries = [CanaryResult(name=c["canary"], detected=bool(c["detected"]),
+                                 detail=c["detail"] or "") for c in canary_rows]
+        notes = [n for n in old.get("data_quality") or []
+                 if not n.startswith("AI analysis did not complete") and "live lookups" not in n
+                 and not n.startswith("Re-analysed on ")]
+        log.info("re-analysing %s: %d signals, %d metrics, %d sources, window %s",
+                 run_id, len(signals), len(metrics), len(health), window)
+
+        with _timed(timings, "investigate"):
+            analysis, harness_notes, usage, ai_used = self._investigate(
+                ctx, health, metrics, signals, notes, baseline)
+        with _timed(timings, "adjudicate"):
+            stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M")
+            redo = (f"Re-analysed on {stamp} UTC from this run's stored events and signals; "
+                    f"the original report is kept as report-{run_id}.original.*.")
+            report = self._adjudicate(ctx, analysis, health, metrics, signals,
+                                      notes + harness_notes + [redo], canaries, usage)
+            outcome.report = report
+            self.store.replace_findings(run_id, started,
+                                        report.findings + report.suppressed_findings)
+            report.ai_model = ai_used.model if ai_used and not report.degraded else ""
+            if analysis is None and self.settings.ai.enabled:
+                report.analysis_failed = True
+                report.analysis_error = next(
+                    (n for n in harness_notes if n.startswith("AI analysis did not complete")),
+                    "AI analysis did not complete")[:600]
+            report.analysis_seconds = timings.get("investigate")
+            report.web_url = self.settings.web.public_url
+        with _timed(timings, "render"):
+            skip = frozenset() if send_email else frozenset({"smtp"})
+            outputs = [o for o in self.load_outputs() if o.name not in skip]
+            for name in {o.renderer for o in outputs} | {"plaintext"}:
+                outcome.rendered[name] = render_with(name, report)
+            leaks = scan_for_secrets(report, "\n".join(outcome.rendered.values()),
+                                     self.settings.secrets)
+            if leaks:
+                outcome.error = (f"re-analysis not delivered: rendered report contains "
+                                 f"configured secret value(s): {leaks}")
+                return outcome
+        with _timed(timings, "deliver"):
+            outcome.deliveries = self._deliver(outputs, outcome.rendered, report, ctx)
+        ai = ai_used or self.settings.ai
+        self.store.finish_run(run_id, status=report.status.value,
+                              finding_count=report.finding_count, degraded=report.degraded,
+                              model=ai.model, provider=ai.provider,
+                              input_tokens=usage.input_tokens, output_tokens=usage.output_tokens,
+                              cache_read_tokens=usage.cache_read_tokens, cost_usd=usage.cost_usd,
+                              error=None)
+        log.info("re-analysis of %s finished: %s, %d finding(s)", run_id,
+                 report.status.value, report.finding_count)
+        return outcome
+
     def _investigate(self, ctx, health, metrics, signals, notes, baseline):
         """Run the analysis on the active model, falling back in order through
         DAWNPATROL_AI_FALLBACK when one fails.
@@ -503,6 +679,10 @@ class Runner:
         chain = self.settings.ai_chain
         failures: list[str] = []
         extra: list[str] = []
+        #: A model that got as far as submitting, but whose analysis never passed
+        #: the format check: (author label, author config, attempt, problems).
+        #: Later models only reformat it - the investigation is not redone.
+        rejected: tuple[str, Any, dict, list[str]] | None = None
         for attempt, (name, ai) in enumerate(chain):
             # The cost ceiling covers the whole run, so a fallback only gets
             # what the failed attempts left of it.
@@ -521,9 +701,24 @@ class Runner:
             else:
                 harness = Harness(provider=provider, settings=self.settings, ai=ai,
                                   store=self.store, profile=self.profile, broker=broker)
-                result = harness.run(ctx=ctx, health=health, metrics=metrics,
-                                     signals=signals, notes=notes, baseline=baseline)
+                if rejected is not None:
+                    result = harness.reformat(ctx=ctx, signals=signals, baseline=baseline,
+                                              attempt=rejected[2], problems=rejected[3],
+                                              author=rejected[0])
+                else:
+                    result = harness.run(ctx=ctx, health=health, metrics=metrics,
+                                         signals=signals, notes=notes, baseline=baseline)
             usage.add(result.usage)
+
+            if result.ok and rejected is not None:
+                extra.append(
+                    f"The analysis below was written by {rejected[0]}; its submission "
+                    f"did not match the required format, so {label} reformatted it "
+                    f"without re-running the investigation."
+                )
+                extra.extend(result.notes)
+                extra.append(broker.stats.summary())
+                return result.analysis, extra, usage, rejected[1]
 
             if result.ok:
                 if failures:
@@ -535,15 +730,23 @@ class Runner:
                 extra.append(broker.stats.summary())
                 return result.analysis, extra, usage, ai
 
-            failures.append(f"{label} failed: {str(result.error)[:300]}")
-            log.error("analysis on %s failed: %s", label, result.error)
+            if rejected is not None:
+                failures.append(f"{label} could not reformat it: {str(result.error)[:300]}")
+                log.error("reformatting on %s failed: %s", label, result.error)
+            else:
+                failures.append(f"{label} failed: {str(result.error)[:300]}")
+                log.error("analysis on %s failed: %s", label, result.error)
+                if result.rejected_submission is not None:
+                    rejected = (label, ai, result.rejected_submission, result.format_problems)
             if result.budget_exceeded:
                 # Hitting the ceiling is not a provider failure, and falling back
                 # would only spend more.
                 extra.extend(result.notes)
                 break
             if attempt + 1 < len(chain):
-                log.warning("falling back to AI model %s", chain[attempt + 1][0])
+                log.warning("%s AI model %s",
+                            "handing the analysis to be reformatted by" if rejected
+                            else "falling back to", chain[attempt + 1][0])
 
         extra.append(broker.stats.summary())
         extra.append(

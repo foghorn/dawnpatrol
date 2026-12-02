@@ -146,6 +146,22 @@ def build_app(gateway: McpGateway, *, password: str = "", session_hours: int = 1
                                     status_code=303)
         return RedirectResponse("/runs", status_code=303)
 
+    async def reanalyze(request: Request) -> Response:
+        form = await checked_form(request)
+        if form is None:
+            return forbidden()
+        run_id = request.path_params["run_id"]
+        try:
+            result = await gateway.call("reanalyze_run", run_id=run_id,
+                                        send_email=form.get("send_email") == "on",
+                                        requested_by="web")
+        except GatewayError as exc:
+            return await failure(request, exc)
+        if isinstance(result, dict) and result.get("error"):
+            return RedirectResponse("/runs?" + urlencode({"busy": result["error"]}),
+                                    status_code=303)
+        return RedirectResponse("/runs", status_code=303)
+
     async def runs_page(request: Request) -> Response:
         """Start a run, and watch the current (or last) one."""
         try:
@@ -320,6 +336,7 @@ def build_app(gateway: McpGateway, *, password: str = "", session_hours: int = 1
     routes = [
         Route("/", dashboard),
         Route("/runs/start", start, methods=["POST"]),
+        Route("/runs/{run_id}/reanalyze", reanalyze, methods=["POST"]),
         Route("/runs", runs_page),
         Route("/live", old_live),
         Route("/api/progress", api_progress),
