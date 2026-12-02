@@ -280,6 +280,25 @@ def test_auto_reads_num_ctx_from_ollama(monkeypatch):
     assert seen[0]["max_tokens"] < 30000
 
 
+def test_auto_reads_context_from_models_endpoint(monkeypatch):
+    """strata / Switchboard advertise the window in /v1/models; that wins over Ollama."""
+    seen: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": [{"id": "other", "context_length": 999999},
+                                                      {"id": "m", "context_length": 20000}]})
+        if request.url.path == "/api/show":
+            raise AssertionError("Ollama should not be asked when /v1/models answers")
+        seen.append(json.loads(request.content))
+        return httpx.Response(200, json=_reply(SUBMIT_TOOL, "1", 50, '{"findings": []}'))
+
+    p = _provider(monkeypatch, handler, context_tokens=-1, base_url="http://test.local/v1")
+    assert p.run_agent(system_static="s", system_context="c", user_message="u",
+                       tools=_tools(), max_turns=3).ok
+    assert seen[0]["max_tokens"] < 20000
+
+
 def test_auto_without_num_ctx_leaves_management_off(monkeypatch):
     seen: list[dict] = []
 

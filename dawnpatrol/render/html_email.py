@@ -113,8 +113,13 @@ def render(report: Report) -> str:
         add(f'<p style="margin:12px 0 4px 0;"><a href="{escape(report.report_url)}" '
             f'style="{_BUTTON_STYLE}">Open this report in the web console</a></p>')
     if report.degraded:
-        add(f'<p style="{_P_STYLE}"><em>AI analysis was unavailable for this run. '
-            f'Statistics only.</em></p>')
+        if report.analysis_failed:
+            add(f'<p style="{_P_STYLE}color:#b42318;"><strong>The AI analysis failed for this '
+                f'run, so there are no findings below - only statistics.</strong> '
+                f'{escape(report.analysis_error)}</p>')
+        else:
+            add(f'<p style="{_P_STYLE}"><em>AI analysis was unavailable for this run. '
+                f'Statistics only.</em></p>')
 
     add(f'<h2 style="{_H2_STYLE}">Executive summary</h2>')
     summary = escape(report.executive_summary) or "<em>No analysis narrative produced.</em>"

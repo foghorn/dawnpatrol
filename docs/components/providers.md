@@ -18,7 +18,9 @@ designators can be uncommented at once without conflict; a `Provider` subclass n
 needs to know its own designator name, since `AISettings` arrives already fully resolved
 for whichever one is active. `DAWNPATROL_AI_FALLBACK` lists designators to try in order
 when the active one fails, so a provider's failure path matters. Return an `AgentRun`
-with `error` set, or raise, and the runner moves on to the next model; raise
+with `error` set, or raise, and the runner moves on to the next model (which only
+reformats the analysis, without investigating, if the failure was a rejected
+submission); raise
 `BudgetExceeded` only for a real spend ceiling, since that one never falls back.
 
 ## The contract

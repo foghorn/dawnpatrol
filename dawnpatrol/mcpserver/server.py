@@ -155,6 +155,22 @@ def build_server(settings: Settings, profile: Profile, store: Store,
         return ctx.get_run_progress()
 
     @mcp.tool()
+    def reanalyze_run(
+        run_id: Annotated[str, Field(
+            description="The stored run to analyse again, as list_reports shows it.")],
+        send_email: Annotated[bool, Field(
+            description="Also email the new report. Default false.")] = False,
+        requested_by: Annotated[Literal["mcp", "web"], Field(
+            description="Who is asking, shown in the progress view.")] = "mcp",
+    ) -> dict:
+        """Run the AI analysis again for a stored run - for one whose analysis
+        failed or came out poor - in the background. Uses that run's own stored
+        events, signals and statistics (nothing is collected again), keeps the run
+        id, and replaces its report (the first version is kept). Only one run or
+        re-analysis happens at a time. Follow it with get_run_progress."""
+        return ctx.reanalyze_run(run_id, send_email, requested_by)
+
+    @mcp.tool()
     def start_analysis(
         sources: Annotated[list[str] | None, Field(
             description="Source names from list_source_plugins. Omit to use every "

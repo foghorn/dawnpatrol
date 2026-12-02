@@ -214,6 +214,8 @@ def test_every_model_failing_degrades_and_names_each_failure(fallback_runner, mo
     note = next(n for n in report.data_quality if "did not complete" in n)
     assert "local (broken/local-1) failed" in note
     assert "cloud (stub/cloud-1) failed" in note
+    # Marked as a failure (not "AI switched off"), so outputs never skip it.
+    assert report.analysis_failed and report.analysis_error.startswith("AI analysis did not")
 
 
 # --------------------------------------------------------------------------- #
@@ -273,14 +275,37 @@ def test_a_model_that_fixes_its_format_when_asked_is_used(sloppy_runner):
     assert not any("fallback model" in n for n in report.data_quality)
 
 
-def test_a_model_that_keeps_the_wrong_format_falls_back_to_the_next(sloppy_runner, store):
+def test_a_wrongly_formatted_analysis_is_reformatted_by_the_next_model(sloppy_runner, store):
+    """The next model gets the rejected attempt and only the submit tool: it
+    reformats, it does not investigate again."""
     report = sloppy_runner.run().report
     assert not report.degraded
     assert report.finding_count == 1
-    note = next(n for n in report.data_quality if "fallback model cloud" in n)
-    assert "still did not match the required format" in note
-    assert store.recent_runs(1)[0]["model"] == "cloud-1"
-    assert report.ai_model == "cloud-1", "the header names the fallback that wrote it"
+    note = next(n for n in report.data_quality if "reformatted it" in n)
+    assert "written by local" in note and "without re-running the investigation" in note
+    assert StubProvider.last_tools == ["submit_analysis"], "no data tools for a reformat"
+    assert "<attempted_analysis>" in StubProvider.last_message
+    assert "Block 203.0.113.45" in StubProvider.last_message, "the attempt is handed over"
+    assert "is not of type 'object'" in StubProvider.last_message, "with its problems"
+    assert "report formatter" in StubProvider.last_system
+    assert report.ai_model == "local-1", "the analysis is credited to the model that wrote it"
+    assert store.recent_runs(1)[0]["model"] == "local-1"
+
+
+def test_a_failed_reformat_does_not_rerun_the_analysis(sloppy_runner, monkeypatch):
+    calls = []
+
+    def run_agent(self, *, system_static, system_context, user_message,
+                  tools, max_turns, on_turn=None):
+        calls.append([t.name for t in tools])
+        return AgentRun(usage=TokenUsage(calls=1), error="could not do it")
+
+    monkeypatch.setattr(StubProvider, "run_agent", run_agent)
+    report = sloppy_runner.run().report
+    assert report.degraded and report.analysis_failed
+    assert calls == [["submit_analysis"]], "one reformat attempt, never a full analysis"
+    note = next(n for n in report.data_quality if "did not complete" in n)
+    assert "could not reformat it" in note
 
 
 def test_findings_sent_as_json_text_are_used_without_a_correction(sloppy_runner, monkeypatch):
@@ -735,3 +760,54 @@ def test_the_email_header_names_the_model_and_how_long_the_analysis_took(runner)
 ])
 def test_analysis_durations_read_naturally(seconds, shown):
     assert _duration(seconds) == shown
+
+
+# --------------------------------------------------------------------------- #
+# Re-analysis of a stored run
+# --------------------------------------------------------------------------- #
+
+
+def test_a_failed_run_can_be_reanalysed_from_its_stored_data(runner, settings, store):
+    StubProvider.analysis = None
+    failed = runner.run()
+    run_id = failed.run_id
+    assert failed.report.degraded and failed.report.analysis_failed
+
+    # Re-analysis sees only real signals (never the canaries), like the model in a
+    # normal run, so the analysis cites one of the run's stored signals.
+    real = next(s["signal_id"] for s in store.signals_for(run_id))
+    StubProvider.analysis = json.loads(json.dumps(GOOD_ANALYSIS))
+    StubProvider.analysis["findings"][0]["signal_ids"] = [real]
+    redo = runner.reanalyze(run_id)
+    assert redo.error is None
+    report = redo.report
+    assert not report.degraded and not report.analysis_failed
+    assert report.run_id == run_id and report.finding_count == 1
+    assert any(n.startswith("Re-analysed on ") for n in report.data_quality)
+    assert not any("did not complete" in n for n in report.data_quality)
+    assert any(m.label for m in report.metrics), "labels come back from the analyzers"
+
+    day = next(settings.output_dir.glob("20*"))
+    original = json.loads((day / f"report-{run_id}.original.json").read_text())
+    rewritten = json.loads((day / f"report-{run_id}.json").read_text())
+    assert original["degraded"] is True and rewritten["degraded"] is False
+    assert rewritten["finding_count"] == 1
+
+    row = next(r for r in store.recent_runs(5) if r["run_id"] == run_id)
+    assert row["finding_count"] == 1 and not row["degraded"]
+
+    # Again: findings are replaced, not duplicated, and the original copy stays.
+    runner.reanalyze(run_id)
+    from sqlalchemy import func, select
+
+    from dawnpatrol import schema as S
+    with store.engine.connect() as conn:
+        n = conn.execute(select(func.count()).select_from(S.findings)
+                         .where(S.findings.c.run_id == run_id)).scalar_one()
+    assert n == 1
+    assert json.loads((day / f"report-{run_id}.original.json").read_text())["degraded"]
+
+
+def test_reanalysing_an_unknown_run_is_a_clear_error(runner):
+    out = runner.reanalyze("20260101T000000Z-nope00")
+    assert out.error and "no run" in out.error and out.report is None

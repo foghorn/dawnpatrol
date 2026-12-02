@@ -465,3 +465,31 @@ def test_no_console_links_without_a_public_url():
     assert r.report_url == "" and r.finding_url("F1") == ""
     for name in ("html_email", "plaintext", "markdown", "html"):
         assert "web console" not in render_with(name, r).lower(), name
+
+
+def test_a_failed_analysis_is_always_emailed(monkeypatch):
+    """A night whose analysis failed must not vanish behind the severity filter."""
+    from dawnpatrol.outputs.smtp_email import SMTPEmailOutput
+    from dawnpatrol.render.plaintext import subject_line
+
+    monkeypatch.setenv("DAWNPATROL_OUTPUT_SMTP_RUN_WHEN", "IMPORTANT")
+    monkeypatch.setenv("DAWNPATROL_OUTPUT_SMTP_MIN_SEVERITY", "high")
+    output = SMTPEmailOutput()
+    output.configure()
+    failed = make_report(status=Status.GREEN, degraded=True, analysis_failed=True,
+                         analysis_error="AI analysis did not complete (switchboard failed: x)")
+    assert output.should_run(failed) == (True, "")
+    assert "ANALYSIS FAILED" in subject_line(failed)
+    assert "AI ANALYSIS FAILED" in render_with("plaintext", failed)
+    assert "The AI analysis failed for this run" in render_with("html_email", failed)
+
+    # AI switched off on purpose is not a failure: the filters still apply.
+    off = make_report(status=Status.GREEN, degraded=True)
+    assert not output.should_run(off)[0]
+    assert "ANALYSIS FAILED" not in subject_line(off)
+
+    # RUN_WHEN=never still means never.
+    monkeypatch.setenv("DAWNPATROL_OUTPUT_SMTP_RUN_WHEN", "NEVER")
+    never = SMTPEmailOutput()
+    never.configure()
+    assert not never.should_run(failed)[0]

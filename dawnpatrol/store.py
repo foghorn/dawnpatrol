@@ -299,6 +299,12 @@ class Store:
             out.append(d)
         return out
 
+    def replace_findings(self, run_id: str, ts: datetime, findings: Sequence[Finding]) -> None:
+        """A run's findings, replacing any stored before (re-analysis)."""
+        with self.engine.begin() as conn:
+            conn.execute(delete(S.findings).where(S.findings.c.run_id == run_id))
+        self.save_findings(run_id, ts, findings)
+
     def save_findings(self, run_id: str, ts: datetime, findings: Sequence[Finding]) -> None:
         if not findings:
             return

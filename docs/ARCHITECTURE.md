@@ -504,7 +504,9 @@ formatting. `run_when` (`DAWNPATROL_OUTPUT_<NAME>_RUN_WHEN=AMBER,RED` /
 `IMPORTANT` / `ALWAYS` / `NEVER`) makes "page me only when something's notable, but
 always write the file" a per-destination config setting, not prompt logic.
 `Report.has_important()` is what `IMPORTANT` checks against: status other than GREEN, a
-failed canary, or an unusable source.
+failed canary, or an unusable source. A report with `analysis_failed` set (AI enabled, no
+model produced an analysis) bypasses every filter except `NEVER`, and its subject says
+`ANALYSIS FAILED`, so a failed analysis is never a silent GREEN.
 
 Three outputs ship: `file_report.py` (writes `${OUTPUT_DIR}/YYYY-MM-DD/report-<run_id>.*`
 plus a `latest.*` copy of each configured format — always enabled, the durable record of
@@ -760,9 +762,10 @@ by field (`recommended_actions[0]: 'Block 203.0.113.45' is not of type 'object'`
 includes the full schema (the first follow-up only; later ones list the problems and
 point back to it, so repeated corrections don't crowd a local model's context), and asks
 the model to submit again in exactly that format.
-A fourth mismatch ends that model's attempt with the problems as its error, so the
-runner falls back to the next model (§9), and if none is left the run sends the
-statistics-only report. A model that corrects itself is used, with a data-quality note
+A fourth mismatch ends that model's attempt with the problems as its error; the
+toolbox keeps that last rejected submission and its problems, and the runner hands them
+to the next model to reformat (§9) rather than re-running the investigation. If none is
+left, the run sends the statistics-only report. A model that corrects itself is used, with a data-quality note
 saying a correction was needed. An analysis returned as content instead of a tool call
 goes through the same check. A model that ends its turn with no tool call and no
 analysis in its content gets one reminder to call `submit_analysis` (through the
@@ -1026,9 +1029,21 @@ does it.
 designators to try, in order, when the active one fails. Failing means the provider
 can't be built, reports itself unavailable, errors or times out mid-run, ends
 without submitting an analysis, or still submits one that doesn't match the schema after
-being asked to correct it (§6.5). Each attempt starts fresh on the same evidence
-bundle. The report and the `runs` row record the model that actually produced the
-analysis, and a data-quality note says which model failed and why. Two limits keep a
+being asked to correct it (§6.5). How the next model is used depends on how far the
+failed one got:
+- **No submission** (unavailable, error, timeout, never submitted): the next model starts
+  fresh on the same evidence bundle and does the whole analysis.
+- **A submission rejected for its format:** the next model gets `Harness.reformat()`
+  instead: the `reformat.md` prompt, the rejected attempt (fenced as untrusted data, since
+  a model reading attacker-influenced logs wrote it) with its format problems, and only
+  the `submit_analysis` tool, for at most six turns. It restructures and submits; the
+  same format check and adjudication then apply, so a finding still needs real
+  citations. If it can't, the attempt goes to the model after it, again only to
+  reformat: once an analysis exists, the investigation is never repeated. The analysis is
+  credited to the model that wrote it, and a data-quality note names the reformatter.
+
+The report and the `runs` row record the model that produced the analysis, and a
+data-quality note says which model failed and why. Two limits keep a
 fallback from multiplying cost:
 - **Shared cost ceiling:** `DAWNPATROL_AI_MAX_COST_USD` covers the whole run, so a
   fallback only gets what the failed attempts left of it.
@@ -1102,6 +1117,7 @@ dawnpatrol run --stop-after analyze     # no API spend; dumps the evidence bundl
 dawnpatrol run --dry-run                # everything except real delivery
 dawnpatrol run --ephemeral              # real run, real delivery — deletes its own DB rows/files after
 dawnpatrol delete-run <id> [--force]    # delete one run's rows and report files on demand
+dawnpatrol reanalyze <id> [--email]     # redo the analysis for a stored run from its stored data
 dawnpatrol runs                         # recent run history
 dawnpatrol canary                       # last detection self-test
 dawnpatrol probe                        # connectivity + auth check on every source
@@ -1199,6 +1215,7 @@ pipeline already does:
 | `get_finding` | one finding from the run's JSON report plus `Store.signals_for()` — the stored signals and evidence behind it |
 | `trigger_analysis` | `Runner.run()` — the identical pipeline a scheduled run executes, waiting for the result |
 | `start_analysis` | the same `Runner.run()` in a background thread (`cli.cmd_serve`'s `start_run`), returning the `run_id` at once |
+| `reanalyze_run` | `Runner.reanalyze()` in the same background thread and lock |
 | `get_run_progress` | `progress.read_progress()` — the live progress file every run writes |
 
 Two things carry the actual safety weight. **It's one door onto existing rooms, not a new
@@ -1247,6 +1264,19 @@ readable via `read_notebook`. A note still cannot fabricate a finding —
 going in, and a note is neither a signal nor an event. `delete_notebook_entry` removes one immediately, no expiry mechanism, since a
 note is context an agent retracts when it's stale or wrong, not a tuning rule that needs
 its own audit trail the way a suppression does.
+
+**Re-analysis.** `Runner.reanalyze(run_id)` redoes stages 7–10 for a stored run without
+collecting anything: it rebuilds the run's inputs from the database (stored signals,
+statistics as recorded, source health, canary results, the window) plus the devices from
+its JSON report, re-runs the analyzers over the run's stored events only to recover
+metric labels (the database keeps values, not labels), then investigates, adjudicates,
+renders and delivers as a normal run would. Signals are not regenerated, because
+novelty-based ones would vanish now that the run's own entities are known. The run keeps
+its id; findings are replaced, the first report is kept as `report-<id>.original.*`, and
+email is skipped unless asked. Entry points: the `reanalyze` CLI command (refuses while
+another run is in progress), the `reanalyze_run` MCP tool, and the console's **Re-run
+analysis** button, both of which use `cmd_serve`'s `start_run(reanalyze=...)` under the
+shared run lock.
 
 **The web console.** `dawnpatrol/web/` is a browser front end that is itself an MCP client: every page is
 a handful of tool calls through `web/gateway.py`, never a database read. Inside

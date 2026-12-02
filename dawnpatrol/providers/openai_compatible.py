@@ -318,10 +318,10 @@ class OpenAICompatibleProvider(Provider):
                         tools: list[ToolSpec]) -> ContextWindow | None:
         limit = self.settings.context_tokens
         if limit < 0:
-            limit = self._ollama_num_ctx(client)
+            limit = self._models_context(client) or self._ollama_num_ctx(client)
             if not limit:
                 log.warning("context: CONTEXT_TOKENS=auto, but the server did not report "
-                            "num_ctx for %s; context management is off",
+                            "a context window for %s; context management is off",
                             self.settings.model)
                 return None
         if limit <= 0:
@@ -332,6 +332,24 @@ class OpenAICompatibleProvider(Provider):
             max_output_tokens=self.settings.max_tokens,
             fixed_chars=len(json.dumps(self._tool_defs(tools), separators=(",", ":"))),
         )
+
+    def _models_context(self, client: httpx.Client) -> int:
+        """The window the server advertises for the model in /v1/models (strata,
+        Switchboard, vLLM, llama.cpp router ...), or 0 if it doesn't say."""
+        try:
+            resp = client.get(self.endpoint.removesuffix("/chat/completions") + "/models", timeout=15)
+            resp.raise_for_status()
+            for m in resp.json().get("data") or []:
+                if not isinstance(m, dict) or m.get("id") != self.settings.model:
+                    continue
+                meta = m.get("meta") if isinstance(m.get("meta"), dict) else {}
+                for v in (m.get("context_length"), m.get("max_context_length"), m.get("max_model_len"),
+                          m.get("max_input_tokens"), meta.get("n_ctx")):
+                    if isinstance(v, int) and not isinstance(v, bool) and v > 0:
+                        return v
+        except Exception as exc:  # noqa: BLE001
+            log.debug("context: /v1/models failed: %s", exc)
+        return 0
 
     def _ollama_num_ctx(self, client: httpx.Client) -> int:
         """The model's num_ctx from Ollama's /api/show, or 0 if unavailable."""

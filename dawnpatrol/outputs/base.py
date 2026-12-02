@@ -68,6 +68,10 @@ class Output(ABC):
         """Decide delivery. Returns (run, reason-if-skipped)."""
         if not self.run_when:
             return False, "disabled by RUN_WHEN=never"
+        if report.analysis_failed:
+            # A failed analysis must never be silent: deliver it whatever the
+            # status and severity filters say.
+            return True, ""
         if report.status not in self.run_when:
             return False, f"status {report.status} not in {sorted(s.value for s in self.run_when)}"
         if self.important_only and not report.has_important():

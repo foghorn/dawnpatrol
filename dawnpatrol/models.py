@@ -640,6 +640,11 @@ class Report:
     # how long the investigate stage took, failed attempts included.
     ai_model: str = ""
     analysis_seconds: float | None = None
+    #: The AI analysis was supposed to run and didn't produce one (every model
+    #: failed), as opposed to AI being switched off. Outputs deliver these
+    #: regardless of their severity filters, so a failure is never silent.
+    analysis_failed: bool = False
+    analysis_error: str = ""
     #: The web console's public address (DAWNPATROL_WEB_PUBLIC_URL), when set:
     #: renderers then link to this run's page there. Empty means no links.
     web_url: str = ""
@@ -727,6 +732,8 @@ class Report:
             },
             "status": str(self.status),
             "degraded": self.degraded,
+            "analysis_failed": self.analysis_failed,
+            "analysis_error": self.analysis_error or None,
             "executive_summary": self.executive_summary,
             "web_url": self.report_url or None,
             "finding_count": self.finding_count,

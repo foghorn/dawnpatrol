@@ -18,6 +18,22 @@
   <p class="summary">{{ report.executive_summary }}</p>
 </section>
 
+<section class="card{% if report.degraded %} running{% endif %}">
+  {% if report.degraded %}
+  <h2>The AI analysis is missing from this run</h2>
+  <p>{{ report.analysis_error or "This report has statistics only." }} You can run the analysis again over this run's stored data.</p>
+  {% else %}
+  <details><summary class="muted">Re-run the analysis for this run</summary>
+  {% endif %}
+  <form method="post" action="/runs/{{ report.run_id }}/reanalyze" class="start-form" data-confirm="Run the analysis again for {{ report.run_id }}? Its report will be replaced; the first version is kept.">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label class="check"><input type="checkbox" name="send_email"> Send the new report by email</label>
+    <button class="button{% if not report.degraded %} secondary{% endif %}" type="submit">Re-run analysis</button>
+    <p class="hint">Uses this run's own stored events, signals and statistics; nothing is collected again. Works while the run's raw events are kept (the retention period). Progress shows on the Runs page.</p>
+  </form>
+  {% if not report.degraded %}</details>{% endif %}
+</section>
+
 <section class="card">
   <h2>Findings</h2>
   {% if findings %}
