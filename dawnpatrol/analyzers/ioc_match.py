@@ -1,5 +1,10 @@
 """Match the run's traffic and DNS lookups against operator-supplied IoC lists.
 
+Addresses are matched wherever the run saw them (``EventQuery.CONTACT_KINDS``):
+firewall and flow logs, web requests, SSH and console logins, cloud API calls
+and GuardDuty findings. User agents are matched on web requests and cloud API
+calls, and URL markers in requested paths.
+
 Lists live in DAWNPATROL_IOC_PATHS (default ``/etc/dawnpatrol/iocs``); see
 ``iocs.py`` for the formats. Every distinct address and domain in the run is
 checked - not a top-N - because the contact that matters is usually a single
@@ -7,7 +12,8 @@ probe or a single lookup.
 
 One signal per matched indicator. Its severity is the list's own (tier T1-T4 or
 a severity column), with one adjustment: when every contact was inbound and
-the firewall dropped or rejected all of it, the signal is capped at LOW. A
+every contact was turned away (firewall drops, refused 4xx web requests,
+failed logins, denied cloud calls), the signal is capped at LOW. A
 listed address knocking on a closed door is worth recording, not worth an
 AMBER report; an internal host reaching out to it, or anything accepted, keeps
 the list's full severity.
@@ -112,6 +118,9 @@ class IocMatchAnalyzer(Analyzer):
             return None
         inbound = [r for r in rows if r["src_ip"] in values]
         outbound = [r for r in rows if r["dst_ip"] in values and r["src_ip"] not in values]
+        seen_in = Counter()
+        for r in rows:
+            seen_in[str(r.get("kind") or "firewall")] += r["hits"]
         accepted_in = sum(r["hits"] for r in inbound if _allowed(r))
         blocked_in = sum(r["hits"] for r in inbound if not _allowed(r))
         out_allowed = sum(r["hits"] for r in outbound if _allowed(r))
@@ -131,12 +140,14 @@ class IocMatchAnalyzer(Analyzer):
         if outbound:
             what = "contacted by an internal host"
         elif accepted_in:
-            what = "connected in and was accepted"
+            what = _got_through(inbound)
         else:
-            what = "probed the network, all blocked"
+            what = "was turned away everywhere it was seen"
         evidence: dict[str, Any] = {
             **ind.to_evidence(),
             "matched": sorted(values)[:_MAX_LISTED],
+            "seen_in": dict(seen_in),
+            "sources": sorted({r.get("source") for r in rows if r.get("source")}),
             "inbound_accepted": accepted_in,
             "inbound_blocked": blocked_in,
             "outbound_allowed": out_allowed,
@@ -149,7 +160,8 @@ class IocMatchAnalyzer(Analyzer):
         }
         if only_blocked_inbound and severity < ind.severity:
             evidence["severity_note"] = (f"list severity {ind.severity.label()} capped at "
-                                         f"LOW: inbound only, every packet blocked")
+                                         f"LOW: inbound only, and every contact was blocked, "
+                                         f"refused or failed")
         entities = [Entity(EntityType.IP, v, "indicator") for v in sorted(values)[:_MAX_LISTED]]
         entities += [Entity(EntityType.IP, ip, "local") for ip in internal[:_MAX_LISTED]]
         return Signal(
@@ -228,8 +240,38 @@ class IocMatchAnalyzer(Analyzer):
 
 
 def _allowed(row: dict[str, Any]) -> bool:
+    """Whether this contact got through, by what kind of event it is."""
     action = (row.get("action") or "").lower()
+    kind = str(row.get("kind") or "firewall")
+    if kind == "http":
+        # Served (2xx/3xx) or reached the application (5xx); 4xx was refused.
+        try:
+            return not 400 <= int(action) < 500
+        except ValueError:
+            return True
+    if kind in ("auth", "other"):
+        # Logins: failures and invalid users were refused. Cloud API calls:
+        # denied and error responses did nothing.
+        return not any(w in action for w in ("fail", "invalid", "denied", "reject", "error"))
+    if kind == "ids":
+        return True          # a detector's finding is never a closed door
     return action not in _BLOCKED
+
+
+def _got_through(inbound: list[dict[str, Any]]) -> str:
+    """Title wording for inbound contact that got through, most serious first."""
+    through = {(str(r.get("kind") or "firewall"), str(r.get("source") or ""))
+               for r in inbound if _allowed(r)}
+    kinds = {k for k, _ in through}
+    if "auth" in kinds:
+        return "logged in"
+    if ("other", "aws_cloudtrail") in through:
+        return "made cloud API calls that succeeded"
+    if "ids" in kinds:
+        return "was named in a GuardDuty finding"
+    if "http" in kinds:
+        return "made web requests that were served"
+    return "connected in and was accepted"
 
 
 def _ts(dt) -> str | None:
@@ -249,7 +291,10 @@ def _hint(ind: Indicator, *, outbound: bool, accepted: bool) -> str:
         parts.append("An internal host initiated this contact, which matters far more than "
                      "inbound scanning: identify the host and what else it talked to.")
     elif accepted:
-        parts.append("Some inbound traffic was accepted: check what service answered.")
+        parts.append("Some of its contact got through (evidence.seen_in says where: web "
+                     "requests served, a successful login, cloud API calls that worked, or "
+                     "accepted firewall traffic): check what it reached and what it did next.")
     else:
-        parts.append("Every inbound packet was blocked, so this is a closed-door probe.")
+        parts.append("Every contact was blocked, refused or failed, so this is a "
+                     "closed-door probe.")
     return " ".join(parts)

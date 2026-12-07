@@ -318,13 +318,19 @@ class EventQuery:
             ).all()
         return [(r[0], r[1], int(r[2] or 0), int(r[3])) for r in rows]
 
+    #: Event kinds whose src/dst addresses are real network contacts: firewall
+    #: and flow logs, web requests, logins (SSH, console), cloud API calls and
+    #: GuardDuty findings. Indicator matching covers all of them.
+    CONTACT_KINDS = (EventKind.FIREWALL, EventKind.FLOW, EventKind.HTTP, EventKind.AUTH,
+                     EventKind.IDS, EventKind.OTHER)
+
     def all_traffic_ips(self) -> set[str]:
-        """Every distinct src/dst address on firewall and flow events, uncapped.
+        """Every distinct src/dst address on contact events (CONTACT_KINDS), uncapped.
 
         For indicator matching, where the one address that matters is likely
         to have a single hit and would be the first to fall off a top-N list.
         """
-        kinds = [str(EventKind.FIREWALL), str(EventKind.FLOW)]
+        kinds = [str(k) for k in self.CONTACT_KINDS]
         out: set[str] = set()
         with self._engine.connect() as conn:
             for col in (S.events.c.src_ip, S.events.c.dst_ip):
@@ -352,23 +358,24 @@ class EventQuery:
 
     def traffic_involving(self, ips: Sequence[str], limit: int = 2000
                           ) -> list[dict[str, Any]]:
-        """Firewall/flow events to or from ``ips``, grouped by pair, port and action."""
+        """Contact events (CONTACT_KINDS) to or from ``ips``, grouped by kind,
+        source, pair, port and action."""
         if not ips:
             return []
         e = S.events.c
-        kinds = [str(EventKind.FIREWALL), str(EventKind.FLOW)]
+        kinds = [str(k) for k in self.CONTACT_KINDS]
         with self._engine.connect() as conn:
             rows = conn.execute(
-                select(e.src_ip, e.dst_ip, e.dst_port, e.proto, e.action,
+                select(e.src_ip, e.dst_ip, e.dst_port, e.proto, e.action, e.kind, e.source,
                        func.count().label("n"), func.min(e.ts), func.max(e.ts))
                 .where(self._base(kind=kinds), or_(e.src_ip.in_(list(ips)),
                                                     e.dst_ip.in_(list(ips))))
-                .group_by(e.src_ip, e.dst_ip, e.dst_port, e.proto, e.action)
+                .group_by(e.src_ip, e.dst_ip, e.dst_port, e.proto, e.action, e.kind, e.source)
                 .order_by(func.count().desc()).limit(limit)
             ).all()
         return [{"src_ip": r[0], "dst_ip": r[1], "dst_port": r[2], "proto": r[3],
-                 "action": r[4], "hits": int(r[5]), "first": _aware(r[6]),
-                 "last": _aware(r[7])} for r in rows]
+                 "action": r[4], "kind": r[5], "source": r[6], "hits": int(r[7]),
+                 "first": _aware(r[8]), "last": _aware(r[9])} for r in rows]
 
     def lookups_of(self, domains: Sequence[str], limit: int = 2000
                    ) -> list[dict[str, Any]]:
@@ -434,14 +441,17 @@ class EventQuery:
     def flow_pairs_for_ioc(self, limit: int = 50000
                            ) -> list[tuple[str | None, str, int | None, str | None, int]]:
         with self._engine.connect() as conn:
+            # Logins, cloud API calls and GuardDuty findings often have no
+            # destination address: they are kept with an empty one (hunts match
+            # either side) and their kind in place of a protocol.
+            dst = func.coalesce(S.events.c.dst_ip, "")
+            proto = func.coalesce(S.events.c.proto, S.events.c.kind)
             rows = conn.execute(
-                select(S.events.c.src_ip, S.events.c.dst_ip, S.events.c.dst_port,
-                       S.events.c.proto, func.count().label("n"))
-                .where(self._base(kind=[str(EventKind.FLOW), str(EventKind.FIREWALL),
-                                        str(EventKind.HTTP)]),
-                       S.events.c.dst_ip.is_not(None))
-                .group_by(S.events.c.src_ip, S.events.c.dst_ip,
-                          S.events.c.dst_port, S.events.c.proto)
+                select(S.events.c.src_ip, dst, S.events.c.dst_port, proto,
+                       func.count().label("n"))
+                .where(self._base(kind=[str(k) for k in self.CONTACT_KINDS]),
+                       or_(S.events.c.dst_ip.is_not(None), S.events.c.src_ip.is_not(None)))
+                .group_by(S.events.c.src_ip, dst, S.events.c.dst_port, proto)
                 .order_by(func.count().desc()).limit(limit)
             ).all()
         return [(r[0], r[1], r[2], r[3], int(r[4])) for r in rows]
