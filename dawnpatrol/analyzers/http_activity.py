@@ -48,6 +48,7 @@ import ipaddress
 import re
 from collections import Counter, defaultdict
 from typing import Any
+from urllib.parse import unquote_plus
 
 from .. import crawlers
 from ..models import AnalyzerResult, Entity, EntityType, EventKind, Metric, Severity, Signal
@@ -82,6 +83,53 @@ INJECTION = re.compile(
     r"\.\./|%2e%2e|/etc/passwd|win\.ini|union(\s|%20|\+)+select|sleep\(\d|"
     r"\$\{jndi:|%24%7bjndi|\{\{.*\}\}|<script|%3cscript|;\s*(wget|curl|sh|bash)\b|"
     r"\|\s*(sh|bash)\b|cmd=|exec\(|base64_decode|php://|file://|/proc/self/", re.I)
+#: SQL-injection payload families, matched against the URL-decoded path. Each
+#: is anchored on syntax that does not occur in ordinary URLs: the payloads
+#: sqlmap and similar tools send (error-based functions, hex CONCAT, CHAR()
+#: chains, time delays, tautologies after a quote, the quote-and-bracket
+#: "breaker" strings they open with).
+SQL_INJECTION = re.compile(
+    r"union(\s|/\*.*?\*/)+(all(\s|/\*.*?\*/)+)?select\b|"
+    r"\b(extractvalue|updatexml)\s*\(|\bexp\s*\(\s*~|floor\s*\(\s*rand\s*\(|"
+    r"\bconcat(_ws)?\s*\(\s*0x[0-9a-f]{2,}|information_schema\.|"
+    r"\bsleep\s*\(\s*\d|\bpg_sleep\s*\(|waitfor\s+delay\s+'|\bbenchmark\s*\(\s*\d|"
+    r"\b(char|chr)\s*\(\s*\d+\s*\)\s*(\|\||\+|,)\s*(char|chr)\s*\(|"
+    r"['\")]\s*(and|or)\s+\(?\s*(\d+|'[^']*')\s*=\s*(\d+|'\w+'?)|"
+    r"\b(and|or)\s+(?P<n>\d+)\s*=\s*(?P=n)\b|"
+    r"order\s+by\s+\d+\s*(--|#)|"
+    r"\(\s*select\s+[\w(*'\"]|\bcase\s+when\b.{0,200}?\bthen\b|"
+    r"(?=[)(.,]*['\"])[)(.,'\"]{6,}|['\"]{2}\s*>", re.I)
+#: Payloads answered 2xx whose response sizes all fall within this many bytes
+#: (or 2% of their size) got the same page whatever was sent: the application
+#: ignored the payload (WordPress's fallback for an unknown action, a generic
+#: error page). Those are counted as refused, not as reaching the application.
+UNIFORM_BYTES = 64
+
+
+def decoded_path(path: str) -> str:
+    """The path URL-decoded, twice if it was double-encoded."""
+    out = path
+    for _ in range(2):
+        nxt = unquote_plus(out)
+        if nxt == out:
+            break
+        out = nxt
+    return out
+
+
+def is_injection(path: str) -> bool:
+    if INJECTION.search(path):
+        return True
+    plain = decoded_path(path)
+    return bool(INJECTION.search(plain) or SQL_INJECTION.search(plain))
+
+
+def _uniform_pages(items: list[dict]) -> bool:
+    """At least three 2xx answers, all essentially the same size."""
+    sizes = sorted(i["pkt_len"] or 0 for i in items)
+    if len(sizes) < 3:
+        return False
+    return sizes[-1] - sizes[0] <= max(UNIFORM_BYTES, sizes[len(sizes) // 2] * 0.02)
 UPLOAD_SCRIPT = re.compile(
     r"/(uploads?|files|images?|img|media|static|assets|tmp|temp|cache|wp-content/uploads)/"
     r"[^?]*\.(php\d?|phtml|jsp|jspx|aspx?|ashx|cgi|pl|py|sh)(\?|$)", re.I)
@@ -200,10 +248,14 @@ class HttpActivityAnalyzer(Analyzer):
     def _injection(self, r: AnalyzerResult, by_client: dict[str, list[dict]]) -> None:
         refused: dict[str, list[dict]] = {}
         for client, items in by_client.items():
-            hits = [i for i in items if INJECTION.search(i["path"])]
+            hits = [i for i in items if is_injection(i["path"])]
             if not hits:
                 continue
-            landed = [i for i in hits if 200 <= i["status"] < 300 or i["status"] >= 500]
+            answered = [i for i in hits if 200 <= i["status"] < 300]
+            broke = [i for i in hits if i["status"] >= 500]
+            if not broke and _uniform_pages(answered):
+                answered = []          # the same page for every payload: ignored
+            landed = answered + broke
             if not landed:
                 refused[client] = hits
                 continue
@@ -222,9 +274,10 @@ class HttpActivityAnalyzer(Analyzer):
             r.signals.append(self._signal(
                 "web.injection_refused", f"Injection attempts from {len(refused)} client(s), "
                 f"all refused", "web.injection_attempt", Severity.LOW, 0.6, everything,
-                "Injection syntax in URLs, every one answered 4xx: background noise "
-                "unless the same clients show up in a signal for something that "
-                "reached the application.",
+                "Injection syntax in URLs (URL-decoded before checking), every one "
+                "refused: answered 4xx, or answered 2xx with the same page whatever the "
+                "payload (the application ignored it). Background noise unless the same "
+                "clients show up in a signal for something that reached the application.",
                 extra={"clients_refused": len(refused)}))
 
     def _webshell(self, r: AnalyzerResult, rows: list[dict]) -> None:

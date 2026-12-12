@@ -230,7 +230,7 @@ whether anything it flagged for follow-up on a prior run actually recurred.
 **`http_activity`** (order 50) reads `HTTP` events (from `ssh_host`). Public sites are
 scanned all day, so most checks rate background noise LOW and save MEDIUM/HIGH for the
 few shapes that mean a request reached the application: a sensitive path answered 2xx,
-an injection attempt that got a 2xx or 5xx, a script answering from an upload folder.
+an injection attempt the application reacted to (a 5xx, or 2xx answers that differ between payloads; one identical page for every payload counts as refused), a script answering from an upload folder.
 It reads up to 200,000 requests per run through `detail_rows()`. Three checks lean on
 state outside the run: fake-crawler detection reads Google's and Microsoft's published
 crawler ranges, which the runner (not the analyzer, which stays offline) refreshes weekly

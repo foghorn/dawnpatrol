@@ -264,7 +264,8 @@ with its own `DAWNPATROL_SOURCE_SSH_<NAME>_*` settings.
 - **What's checked** (the `http_activity` analyzer):
   - scanners;
   - a sensitive file (`.env`, `.git`, backups) actually served;
-  - injection attempts that reached the application;
+  - injection attempts (URLs checked after decoding, including the usual sqlmap
+    payload families) that the application reacted to;
   - web-shell-shaped scripts answering from upload folders;
   - login brute force, server-error spikes and very large responses;
   - WordPress password sprays across many addresses, and any successful login

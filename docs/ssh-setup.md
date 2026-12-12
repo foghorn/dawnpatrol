@@ -208,7 +208,8 @@ and any web findings alongside the rest.
 - **Web requests (`http_activity`):**
   - scanners;
   - a sensitive file such as `.env` or `.git` actually served (HIGH);
-  - injection attempts, rated higher when one reached the application (2xx/5xx);
+  - injection attempts (checked after URL-decoding), rated higher when the
+    application reacted (a 5xx, or 2xx pages that differ between payloads);
   - web-shell-shaped scripts answering from upload folders (HIGH);
   - login brute force, server-error spikes and very large responses;
   - WordPress password sprays across many addresses, and successful logins

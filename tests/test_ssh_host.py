@@ -586,3 +586,41 @@ def test_verified_crawlers_do_not_make_scripts_new(env, store, profile, window, 
     result = HttpActivityAnalyzer().run(EventQuery(store, "web3"), profile, Baseline(store, "web3"))
     (sig,) = _tax(result)["web.new_script"]
     assert [n["path"] for n in sig.evidence["new_scripts"]] == ["/wp-content/plugins/jp/other.php"]
+
+
+def test_url_encoded_sql_injection_is_recognised(env, store, profile, window):
+    """sqlmap-style payloads arrive URL-encoded; error-based, boolean, CHAR()
+    chains and UNION ALL forms are all caught."""
+    payloads = [
+        "/wp-login.php?action=lostpassword%27%29%20AND%20EXTRACTVALUE%289030%2CCONCAT"
+        "%280x5c%2C0x7178626271%2C%28SELECT%20%28ELT%289030%3D9030%2C1%29%29%29%29%29",
+        "/wp-login.php?action=lostpassword%20AND%202239%3D2239",
+        "/wp-login.php?action=lostpassword%27%29%20AND%20%28%27sYit%27%3D%27sYit",
+        "/reviews/?c=G.3%20UNION%20ALL%20SELECT%20NULL%2CNULL--%20x",
+        "/reviews/?c=G.3%20AND%20UPDATEXML%289209%2CCONCAT%280x7e%2C1%29%2C1%29--%20-",
+        "/r.php?type=4%27%20or%20%281%2C2%29%3D%28select%2Afrom%28select%201%29a%29",
+        "/x?id=1%20AND%203989%20IN%20%28SELECT%20%28CHAR%28113%29%2BCHAR%28120%29%29%29",
+        "/x?q=lostpassword%29%27.%28%2C%29.%22%28%2C",
+        "/x?q=1%2527%2520AND%2520SLEEP%25285%2529",   # double-encoded
+    ]
+    clean = ["/search?q=salt+and+pepper", "/posts?page=2&sort=asc&order=title",
+             "/reviews/?c=Y9928&pg=1", "/wp-login.php?action=lostpassword",
+             "/blog/select-the-right-tool-and-1-2-3", "/?s=union+station+schedule"]
+    from dawnpatrol.analyzers.http_activity import is_injection
+    assert [p for p in payloads if not is_injection(p)] == []
+    assert [p for p in clean if is_injection(p)] == []
+
+
+def test_the_same_page_for_every_payload_counts_as_refused(env, store, profile, window):
+    """WordPress answers an unknown action with one fallback page: 200s that are
+    all the same size mean the payload was ignored, not that it reached the app."""
+    ignored = [("198.51.100.36", f"GET /wp-login.php?action=x%27%20AND%20{n}%3D{n} HTTP/1.1",
+                200, 3028 + n % 4, {}) for n in range(1000, 1012)]
+    reacted = [("198.51.100.37", f"GET /item?id=1%27%20AND%20{n}%3D{n} HTTP/1.1",
+                200, 900 + 700 * (n % 3), {}) for n in range(1000, 1006)]
+    tax = _tax(_analyze(store, profile, window, ignored + reacted))
+    by_id = {s.id: s for s in tax["web.injection_attempt"]}
+    assert by_id["web.injection_refused"].severity_hint == Severity.LOW
+    assert "198.51.100.36" in by_id["web.injection_refused"].evidence["clients"]
+    landed = by_id["web.injection_attempt.198.51.100.37"]
+    assert landed.severity_hint == Severity.MEDIUM and landed.evidence["reached_application"] == 6
