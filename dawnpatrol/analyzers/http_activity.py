@@ -124,6 +124,141 @@ def is_injection(path: str) -> bool:
     return bool(INJECTION.search(plain) or SQL_INJECTION.search(plain))
 
 
+#: How a login attempt was answered, by status. 200 is decided separately: a
+#: failed login re-shows the form (the site's usual failure page size), anything
+#: else answered 200 is "unusual".
+_OUTCOME_BY_STATUS = {
+    302: "possible_success", 303: "possible_success",
+    301: "redirected_before_login", 308: "redirected_before_login",
+    401: "refused", 403: "refused", 429: "refused",
+    406: "blocked_by_firewall", 418: "blocked_by_firewall",
+}
+#: A 200 within this much of the site's usual failure page counts as a failure.
+FAILURE_PAGE_TOLERANCE = 0.10
+
+
+def _status_class(status: int) -> str:
+    if status in _OUTCOME_BY_STATUS:
+        return _OUTCOME_BY_STATUS[status]
+    if status >= 500:
+        return "server_error"
+    return "other"
+
+
+#: A size seen at least this often among the day's 200 answers to login POSTs
+#: is one of the site's failure pages (WordPress has several: unknown user,
+#: wrong password, empty field, too many attempts...).
+FAILURE_PAGE_REPEATS = 3
+_CLUSTER_GAP = 64
+
+
+def failure_page_sizes(rows: list[dict]) -> dict[tuple[str, str], dict[str, Any]]:
+    """(site, login path) -> that day's failure-page sizes for 200 answers to
+    login POSTs, across every client: the most common size (``median``) and every
+    size cluster seen at least FAILURE_PAGE_REPEATS times (``clusters``, as
+    (low, high) byte ranges). Needs at least three such answers."""
+    sizes: dict[tuple[str, str], list[int]] = defaultdict(list)
+    for x in rows:
+        if x["program"] == "POST" and x["status"] == 200 and LOGIN.search(x["path"]):
+            sizes[(x["domain"] or "?", x["path"].split("?", 1)[0])].append(x["pkt_len"] or 0)
+    out: dict[tuple[str, str], dict[str, Any]] = {}
+    for key, values in sizes.items():
+        if len(values) < 3:
+            continue
+        values.sort()
+        groups: list[list[int]] = [[values[0]]]
+        for v in values[1:]:
+            if v - groups[-1][-1] <= _CLUSTER_GAP:
+                groups[-1].append(v)
+            else:
+                groups.append([v])
+        out[key] = {"median": values[len(values) // 2],
+                    "clusters": [(g[0], g[-1]) for g in groups
+                                 if len(g) >= FAILURE_PAGE_REPEATS]}
+    return out
+
+
+def _is_failure_page(size: int, usual: dict[str, Any]) -> bool:
+    median = usual["median"]
+    if abs(size - median) <= max(256, median * FAILURE_PAGE_TOLERANCE):
+        return True
+    return any(lo - _CLUSTER_GAP <= size <= hi + _CLUSTER_GAP for lo, hi in usual["clusters"])
+
+
+def login_outcome(posts: list[dict], client_items: list[dict],
+                  failure_sizes: dict[tuple[str, str], dict[str, Any]]) -> dict[str, Any]:
+    """What happened to a client's login attempts, from the access log alone.
+
+    Counts each answer by meaning, compares 200s with the site's failure page,
+    checks whether the client went on to load admin pages (what a successful
+    login almost always does next), and how the attempts ended.
+    """
+    counts: Counter = Counter()
+    unusual: list[dict] = []
+    for x in posts:
+        if x["status"] == 200:
+            usual = failure_sizes.get((x["domain"] or "?", x["path"].split("?", 1)[0]))
+            size = x["pkt_len"] or 0
+            if usual and _is_failure_page(size, usual):
+                counts["failed"] += 1
+            elif usual:
+                counts["unusual_200"] += 1
+                unusual.append(x)
+            else:
+                counts["answered_200_no_baseline"] += 1
+        else:
+            counts[_status_class(x["status"])] += 1
+    first = min(x["ts"] for x in posts)
+    sites = {x["domain"] for x in posts}
+    admin_after = [x for x in client_items
+                   if x["ts"] >= first and x["domain"] in sites and ADMIN.search(x["path"])
+                   and 200 <= x["status"] < 300 and not STATIC.search(x["path"])
+                   and not LOGIN.search(x["path"])]
+    last = sorted(posts, key=lambda x: x["ts"])[-10:]
+    ended = Counter(_status_class(x["status"]) if x["status"] != 200 else "answered_200"
+                    for x in last).most_common(1)[0][0]
+    usual_sizes = sorted({f"{lo}-{hi}" if lo != hi else str(lo)
+                          for (site, _p), v in failure_sizes.items() if site in sites
+                          for lo, hi in (v["clusters"] or [(v["median"], v["median"])])})
+    # A client that got in stops guessing; one that keeps going did not.
+    notable = [x for x in posts if x["status"] in (302, 303)] + unusual
+    after = 0
+    if notable:
+        last_notable = max(x["ts"] for x in notable)
+        after = sum(1 for x in posts if x["ts"] > last_notable)
+    out: dict[str, Any] = {
+        "attempts": len(posts),
+        "outcomes": dict(counts),
+        "possible_successes": counts.get("possible_success", 0),
+        "admin_pages_loaded_after": len(admin_after),
+        "first_admin_page_after": (admin_after[0]["path"][:120] if admin_after else None),
+        "ended_with": ended,
+        "failure_page_bytes": usual_sizes[:6],
+        "attempts_after_last_302_or_unusual": after if notable else None,
+    }
+    if unusual:
+        out["unusual_200_sizes"] = sorted({x["pkt_len"] or 0 for x in unusual})[:10]
+    return out
+
+
+def outcome_phrase(o: dict[str, Any], *, many_clients: bool = False) -> str:
+    """Short title text for an outcome (``many_clients`` for a spray, where later
+    attempts may come from other addresses)."""
+    if o["possible_successes"] and o["admin_pages_loaded_after"]:
+        return "POSSIBLE SUCCESS: a 302 and admin pages loaded after"
+    kept = o.get("attempts_after_last_302_or_unusual")
+    tail = ((f"; the attack continued for {kept} more attempts" if many_clients
+             else f"; it kept trying {kept} more times") if kept else "")
+    if o["possible_successes"]:
+        return (f"{o['possible_successes']} answered 302 (possible success), no admin "
+                f"pages after{tail}")
+    parts = [f"{n} {label}" for key, label in (
+        ("blocked_by_firewall", "blocked"), ("refused", "refused"), ("failed", "failed"),
+        ("redirected_before_login", "redirected before login"),
+        ("unusual_200", "unusual 200s")) if (n := o["outcomes"].get(key))]
+    return "none got in" + (f" ({', '.join(parts)}{tail})" if parts else "")
+
+
 def _uniform_pages(items: list[dict]) -> bool:
     """At least three 2xx answers, all essentially the same size."""
     sizes = sorted(i["pkt_len"] or 0 for i in items)
@@ -183,13 +318,14 @@ class HttpActivityAnalyzer(Analyzer):
                 continue
             by_client[row["src_ip"] or "?"].append(row)
 
-        self._wordpress_logins(r, rows)
+        failure_sizes = failure_page_sizes(rows)
+        self._wordpress_logins(r, rows, failure_sizes)
         self._disguised(r, by_client)
         self._new_scripts(r, rows, baseline)
         self._scanning(r, by_client)
         self._injection(r, by_client)
         self._webshell(r, rows)
-        self._login(r, by_client)
+        self._login(r, by_client, failure_sizes)
         self._errors(r, rows)
         self._large(r, rows, by_client)
         self._admin(r, rows)
@@ -296,17 +432,28 @@ class HttpActivityAnalyzer(Analyzer):
                 "One that answers - especially to POSTs from a few addresses - is the "
                 "classic web shell. Inspect the file on disk and how it got there."))
 
-    def _login(self, r: AnalyzerResult, by_client: dict[str, list[dict]]) -> None:
+    def _login(self, r: AnalyzerResult, by_client: dict[str, list[dict]],
+               failure_sizes: dict[tuple[str, str], int]) -> None:
         for client, items in by_client.items():
             posts = [i for i in items if i["program"] == "POST" and LOGIN.search(i["path"])]
             if len(posts) < LOGIN_POST_MIN:
                 continue
+            outcome = login_outcome(posts, items, failure_sizes)
+            got_in = outcome["possible_successes"] and outcome["admin_pages_loaded_after"]
             r.signals.append(self._signal(
                 f"web.login_bruteforce.{client}",
-                f"{len(posts)} login POSTs from {client}", "web.login_bruteforce",
-                Severity.MEDIUM, 0.6, posts,
-                "Many login attempts from one address. Check the application's own log "
-                "for a success from it, and whether the targeted account exists."))
+                f"{len(posts)} login POSTs from {client} - {outcome_phrase(outcome)}",
+                "web.login_bruteforce", Severity.HIGH if got_in else Severity.MEDIUM, 0.6,
+                posts,
+                "Many login attempts from one address. evidence.outcome reads the access "
+                "log for the result: 418/406 were blocked by the web firewall, 401/403/429 "
+                "refused by login protection, 301 redirected before any login was checked, "
+                "and a 200 the size of the site's usual failure page is a failed login (the "
+                "form shown again). A 302 is what WordPress answers a correct password with, "
+                "and a client that then loads admin pages almost certainly got in. An "
+                "unusual-size 200 is worth a look. This is an inference from status codes "
+                "and sizes: the application's own log is the authority.",
+                extra={"outcome": outcome}))
 
     def _errors(self, r: AnalyzerResult, rows: list[dict]) -> None:
         by_site: dict[str, list[dict]] = defaultdict(list)
@@ -340,7 +487,8 @@ class HttpActivityAnalyzer(Analyzer):
                 extra={"bytes_sent": sent, "largest_paths": sorted(
                     {i["path"][:200] for i in sorted(items, key=lambda x: -(x["pkt_len"] or 0))[:5]})}))
 
-    def _wordpress_logins(self, r: AnalyzerResult, rows: list[dict]) -> None:
+    def _wordpress_logins(self, r: AnalyzerResult, rows: list[dict],
+                          failure_sizes: dict[tuple[str, str], int] | None = None) -> None:
         trusted = _networks(read_list("DAWNPATROL_WEB_TRUSTED_CLIENTS"))
         attempts = [x for x in rows if x["program"] == "POST" and WP_LOGIN.search(x["path"])]
         xmlrpc = [x for x in rows if x["program"] == "POST" and XMLRPC.search(x["path"])]
@@ -354,9 +502,12 @@ class HttpActivityAnalyzer(Analyzer):
                 continue
             sprayed.add(site)
             items.sort(key=lambda i: i["ts"])
+            outcome = login_outcome(items, [x for x in rows if x["src_ip"] in clients],
+                                    failure_sizes or {})
             r.signals.append(self._signal(
                 f"web.login_spray.{site}",
-                f"{site}: {len(items)} login attempts from {len(clients)} clients",
+                f"{site}: {len(items)} login attempts from {len(clients)} clients - "
+                f"{outcome_phrase(outcome, many_clients=True)}",
                 "web.login_spray", Severity.LOW, 0.65, items,
                 "A distributed password attack: many addresses, a few tries each, so "
                 "no single client looks like brute force. It only matters if one "
@@ -365,7 +516,8 @@ class HttpActivityAnalyzer(Analyzer):
                 extra={"login_posts": sum(1 for i in items if XMLRPC.search(i["path"]) is None),
                        "xmlrpc_posts": sum(1 for i in items if XMLRPC.search(i["path"])),
                        "clients": len(clients),
-                       "busiest_clients": dict(clients.most_common(_LIST))}))
+                       "busiest_clients": dict(clients.most_common(_LIST)),
+                       "outcome": outcome}))
 
         failures = Counter((x["domain"], x["src_ip"]) for x in attempts
                            if x["status"] in (200, 401, 403))

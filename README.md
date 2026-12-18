@@ -267,7 +267,9 @@ with its own `DAWNPATROL_SOURCE_SSH_<NAME>_*` settings.
   - injection attempts (URLs checked after decoding, including the usual sqlmap
     payload families) that the application reacted to;
   - web-shell-shaped scripts answering from upload folders;
-  - login brute force, server-error spikes and very large responses;
+  - login brute force, with what came of it read from the access log (blocked,
+    refused, failed, or a possible success followed by admin pages - then HIGH);
+    server-error spikes and very large responses;
   - WordPress password sprays across many addresses, and any successful login
     from an address you haven't listed as yours (`DAWNPATROL_WEB_TRUSTED_CLIENTS`);
   - fake Googlebots and Bingbots (checked against the ranges Google and Microsoft

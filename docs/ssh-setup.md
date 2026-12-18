@@ -211,7 +211,9 @@ and any web findings alongside the rest.
   - injection attempts (checked after URL-decoding), rated higher when the
     application reacted (a 5xx, or 2xx pages that differ between payloads);
   - web-shell-shaped scripts answering from upload folders (HIGH);
-  - login brute force, server-error spikes and very large responses;
+  - login brute force, with what came of it read from the access log (blocked,
+    refused, failed, or a possible success followed by admin pages - then HIGH);
+    server-error spikes and very large responses;
   - WordPress password sprays across many addresses, and successful logins
     from addresses not in `DAWNPATROL_WEB_TRUSTED_CLIENTS`;
   - fake Googlebots/Bingbots and user-agent rotation;

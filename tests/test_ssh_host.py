@@ -624,3 +624,88 @@ def test_the_same_page_for_every_payload_counts_as_refused(env, store, profile, 
     assert "198.51.100.36" in by_id["web.injection_refused"].evidence["clients"]
     landed = by_id["web.injection_attempt.198.51.100.37"]
     assert landed.severity_hint == Severity.MEDIUM and landed.evidence["reached_application"] == 6
+
+
+# --------------------------------------------------------------------------- #
+# Login outcomes: did a password attack get in?
+# --------------------------------------------------------------------------- #
+
+LOGIN = "POST /wp-login.php HTTP/1.1"
+
+
+def _bruteforce(tax, client):
+    return next(s for s in tax["web.login_bruteforce"]
+                if s.id == f"web.login_bruteforce.{client}")
+
+
+def test_a_failed_password_attack_says_none_got_in(env, store, profile, window):
+    """The shape of a real attack: firewall blocks, login-protection refusals and
+    the login form shown again - no 302, no admin pages afterwards."""
+    a = "198.51.100.44"
+    lines = [(a, LOGIN, 418, 611, {}) for _ in range(10)]
+    lines += [(a, LOGIN, 401, 4066, {}) for _ in range(8)]
+    lines += [(a, LOGIN, 200, 4439 + (i % 3) * 60, {}) for i in range(12)]
+    tax = _tax(_analyze(store, profile, window, lines))
+    sig = _bruteforce(tax, a)
+    o = sig.evidence["outcome"]
+    assert sig.severity_hint == Severity.MEDIUM
+    assert o["outcomes"] == {"blocked_by_firewall": 10, "refused": 8, "failed": 12}
+    assert o["possible_successes"] == 0 and o["admin_pages_loaded_after"] == 0
+    assert "none got in (10 blocked, 8 refused, 12 failed)" in sig.title
+
+
+def test_a_302_followed_by_admin_pages_is_high(env, store, profile, window):
+    a = "198.51.100.45"
+    lines = [(a, LOGIN, 200, 4439, {}) for _ in range(24)]
+    lines += [(a, LOGIN, 302, 0, {}), (a, "GET /wp-admin/ HTTP/1.1", 200, 52000, {}),
+              (a, "GET /wp-admin/plugin-install.php HTTP/1.1", 200, 61000, {})]
+    sig = _bruteforce(_tax(_analyze(store, profile, window, lines)), a)
+    o = sig.evidence["outcome"]
+    assert sig.severity_hint == Severity.HIGH and "POSSIBLE SUCCESS" in sig.title
+    assert o["possible_successes"] == 1 and o["admin_pages_loaded_after"] == 2
+    assert o["first_admin_page_after"] == "/wp-admin/"
+
+
+def test_a_302_without_admin_access_and_odd_200s_are_called_out(env, store, profile, window):
+    a, b = "198.51.100.46", "198.51.100.47"
+    lines = [(a, LOGIN, 200, 4439, {}) for _ in range(22)]
+    lines += [(a, LOGIN, 302, 0, {})]
+    lines += [(b, LOGIN, 200, 4439, {}) for _ in range(20)]
+    lines += [(b, LOGIN, 200, 31000, {})]                    # not the failure page
+    tax = _tax(_analyze(store, profile, window, lines))
+    one, two = _bruteforce(tax, a), _bruteforce(tax, b)
+    assert one.severity_hint == Severity.MEDIUM
+    assert "answered 302 (possible success), no admin pages after" in one.title
+    assert two.evidence["outcome"]["outcomes"]["unusual_200"] == 1
+    assert two.evidence["outcome"]["unusual_200_sizes"] == [31000]
+    assert "1 unusual 200s" in two.title
+
+
+def test_redirects_before_login_are_not_attempts_that_got_anywhere(env, store, profile, window):
+    a = "198.51.100.48"
+    lines = [(a, LOGIN, 301, 162, {}) for _ in range(25)]
+    sig = _bruteforce(_tax(_analyze(store, profile, window, lines)), a)
+    assert sig.evidence["outcome"]["outcomes"] == {"redirected_before_login": 25}
+    assert "25 redirected before login" in sig.title
+
+
+def test_several_failure_page_variants_all_count_as_failed(env, store, profile, window):
+    """WordPress shows different error pages (unknown user, wrong password...):
+    any size seen three or more times that day is a failure page."""
+    a = "198.51.100.49"
+    sizes = [2930] * 10 + [3630] * 6 + [3792] * 4 + [3115] * 2 + [9000]
+    lines = [(a, LOGIN, 200, sz, {}) for sz in sizes]
+    o = _bruteforce(_tax(_analyze(store, profile, window, lines)), a).evidence["outcome"]
+    assert o["outcomes"] == {"failed": 22, "unusual_200": 1}
+    assert o["unusual_200_sizes"] == [9000]
+
+
+def test_a_client_that_keeps_guessing_after_an_odd_answer_did_not_get_in(env, store, profile,
+                                                                          window):
+    a = "198.51.100.50"
+    lines = [(a, LOGIN, 200, 4439, {}) for _ in range(10)]
+    lines += [(a, LOGIN, 200, 6013, {})]                     # odd page ...
+    lines += [(a, LOGIN, 418, 611, {}) for _ in range(15)]   # ... then more attempts
+    sig = _bruteforce(_tax(_analyze(store, profile, window, lines)), a)
+    assert sig.evidence["outcome"]["attempts_after_last_302_or_unusual"] == 15
+    assert "it kept trying 15 more times" in sig.title
