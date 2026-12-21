@@ -51,6 +51,46 @@
 </div>
 
 <section class="card">
+  <div class="card-head">
+    <h2>Run history</h2>
+    {% if history|length >= limit and limit < 100 %}<a class="button secondary small" href="/runs?limit=100">Show up to 100</a>{% endif %}
+  </div>
+  {% for r in history %}
+  {% set live = progress.state == "running" and progress.run_id == r.run_id %}
+  <article class="run-card{% if live %} running{% endif %}">
+    <header class="run-card-head">
+      <a class="run-id mono" href="/runs/{{ r.run_id }}">{{ r.run_id }}</a>
+      {% if live %}<span class="chip sev-low">running</span>
+      {% elif r.error %}<span class="status status-failed" title="{{ r.error }}">failed</span>
+      {% elif not r.finished_at %}<span class="chip sev-none">incomplete</span>
+      {% else %}<span class="status status-{{ (r.status or 'none')|lower }}">{{ r.status }}</span>{% endif %}
+      {% if r.degraded and not r.error %}<span class="chip sev-medium">statistics only</span>{% endif %}
+    </header>
+    <p class="muted small run-times">
+      Started {{ r.started_at|when }}
+      · {% if r.finished_at %}finished {{ r.finished_at|when }} · {{ r.started_at|span(r.finished_at) }}{% else %}not finished{% endif %}
+      {% if r.model %}· {{ r.model }}{% endif %}
+    </p>
+    <p class="run-findings">
+      {% set sev = r.findings_by_severity or {} %}
+      {% if sev %}{{ r.finding_count or 0 }} finding(s):
+        {% for s in sev_order %}{% if sev.get(s) %}<span class="chip {{ s|sevclass }}">{{ sev[s] }} {{ s|lower }}</span> {% endif %}{% endfor %}
+        {% for s, n in sev.items() %}{% if s not in sev_order %}<span class="chip sev-none">{{ n }} {{ s|lower }}</span> {% endif %}{% endfor %}
+      {% elif r.finished_at and not r.error %}<span class="muted">No findings</span>
+      {% endif %}
+    </p>
+    <ol class="stages compact">
+    {% for name, state, secs in (progress_stages(progress) if live else stage_view(r)) %}
+      <li class="stage stage-{{ state }}"><span class="stage-name">{{ name }}</span><span class="stage-time">{% if secs is not none %}{{ secs|duration }}{% elif state == "active" %}running{% elif state == "skipped" %}not run{% endif %}</span></li>
+    {% endfor %}
+    </ol>
+  </article>
+  {% else %}
+  <p class="muted">No runs yet.</p>
+  {% endfor %}
+</section>
+
+<section class="card">
   <div class="card-head"><h2>Log</h2><label class="check small"><input type="checkbox" data-follow checked> follow</label></div>
   <pre class="log" data-log>{% for l in progress.log or [] %}{{ l.ts }} {{ "%-7s"|format(l.level) }} {{ l.logger }}  {{ l.msg }}
 {% endfor %}</pre>

@@ -15,6 +15,12 @@ An optional browser view of DawnPatrol:
   call counts, and the run's log, refreshed every two seconds. It also shows
   runs started by the schedule, by MCP, or with `docker exec ... dawnpatrol run`.
   The form is hidden while a run is going and comes back when it ends.
+  Below it, the **run history**: one card per run (the latest 25, up to 100),
+  headed by the run ID, which opens that run's report. Each card shows the
+  run's status, start and finish times and duration, the model, its findings
+  by severity, and its pipeline with each stage's duration; a stage the run
+  never reached shows "not run", and the stage a failed run stopped at shows
+  as failed.
 - **Re-run analysis:** on every run's page (prominent when its analysis is
   missing), a button that runs the AI analysis again over that run's stored
   data and replaces its report. Email is off unless ticked. Progress shows on
@@ -28,7 +34,7 @@ An optional browser view of DawnPatrol:
 | URL | Page |
 |---|---|
 | `/` | Dashboard |
-| `/runs` | Runs: start a run, watch the current or last one (`/live` redirects here) |
+| `/runs` | Runs: start a run, watch the current or last one, and the run history (`?limit=100` for more; `/live` redirects here) |
 | `/runs/<run_id>` | A run's report |
 | `/runs/<run_id>/text` | The same report as plain text |
 | `/runs/<run_id>/reanalyze` (POST) | Re-run the analysis for that run |

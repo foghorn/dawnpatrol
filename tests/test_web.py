@@ -381,3 +381,63 @@ def test_failed_run_page_offers_a_reanalysis(world, store):
     assert r.status_code == 303 and r.headers["location"] == "/runs"
     (call,) = world["started"]
     assert call["reanalyze"] == RUN and call["send_email"] is False and call["trigger"] == "web"
+
+
+# --------------------------------------------------------------------------- #
+# Run history on the Runs page
+# --------------------------------------------------------------------------- #
+
+def test_stage_view_shows_done_failed_and_not_run_stages():
+    from dawnpatrol.web.app import stage_view
+    done = stage_view({"finished_at": "x", "stages": {
+        "collect": 60, "verify": 2, "persist": 40, "analyze": 200, "investigate": 3000,
+        "adjudicate": 0.1, "render": 0.0, "deliver": 0.5}})
+    assert {state for _, state, _ in done} == {"done"}
+    failed = dict((n, s) for n, s, _ in stage_view(
+        {"finished_at": "x", "error": "boom", "stages": {"collect": 60, "verify": 2}}))
+    assert failed["collect"] == "done" and failed["verify"] == "failed"
+    assert failed["persist"] == "skipped" and failed["deliver"] == "skipped"
+    unfinished = {s for _, s, _ in stage_view({"stages": {"collect": 60}})}
+    assert unfinished == {"done", "pending"}
+
+
+def test_list_reports_carries_stages_and_findings_by_severity(world, store):
+    from datetime import UTC, datetime
+
+    from dawnpatrol.mcpserver.tools import ToolContext
+    from dawnpatrol.models import Confidence, Finding
+    store.finish_run(RUN, stages={"collect": 61.5, "investigate": 1800.0})
+    store.save_findings(RUN, datetime.now(UTC), [
+        Finding(id="F1", title="a", severity=Severity.MEDIUM, confidence=Confidence.HIGH,
+                taxonomy="t", what="w"),
+        Finding(id="F2", title="b", severity=Severity.LOW, confidence=Confidence.HIGH,
+                taxonomy="t", what="w"),
+        Finding(id="F3", title="c", severity=Severity.LOW, confidence=Confidence.HIGH,
+                taxonomy="t", what="w")])
+    ctx = ToolContext(settings=world["settings"], profile=None, store=store,
+                      trigger_run=lambda **k: None)
+    (run,) = [r for r in ctx.list_reports(10)["runs"] if r["run_id"] == RUN]
+    assert run["stages"] == {"collect": 61.5, "investigate": 1800.0}
+    assert run["findings_by_severity"] == {"MEDIUM": 1, "LOW": 2}
+    assert "stages_json" not in run
+
+
+def test_runs_page_lists_run_history_with_pipelines(world, store, window):
+    from datetime import UTC, datetime
+
+    from dawnpatrol.models import Confidence, Finding
+    store.finish_run(RUN, stages={"collect": 61.5, "verify": 2.0, "persist": 40.0,
+                                  "analyze": 200.0, "investigate": 1800.0,
+                                  "adjudicate": 0.2, "render": 0.0, "deliver": 0.4})
+    store.save_findings(RUN, datetime.now(UTC), [
+        Finding(id="F1", title="a", severity=Severity.MEDIUM, confidence=Confidence.HIGH,
+                taxonomy="t", what="w")])
+    store.start_run("20261124T060001Z-bad000", 2, window.start, window)
+    store.finish_run("20261124T060001Z-bad000", finished_at=window.end, error="boom",
+                     stages={"collect": 30.0})
+    page = _client(world).get("/runs").text
+    assert "Run history" in page and page.count('<article class="run-card') == 2
+    assert f'href="/runs/{RUN}"' in page and 'href="/runs/20261124T060001Z-bad000"' in page
+    assert "1 medium" in page and "30m 00s" in page          # findings and a stage time
+    assert "stage stage-failed" in page and "not run" in page
+    assert "Started " in page and "finished " in page

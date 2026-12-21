@@ -78,8 +78,10 @@ def build_server(settings: Settings, profile: Profile, store: Store,
     def list_reports(
         limit: Annotated[int, Field(description="How many recent runs to list, 1-100.")] = 10,
     ) -> dict:
-        """List recent runs, newest first: run_id, status, finding count, cost, and
-        time window. Use a run_id from here with get_report."""
+        """List recent runs, newest first: run_id, status, start and finish times,
+        finding count and findings by severity, cost, time window, and each
+        pipeline stage's duration in seconds (stages). Use a run_id from here with
+        get_report."""
         return ctx.list_reports(limit)
 
     @mcp.tool()

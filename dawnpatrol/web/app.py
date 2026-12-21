@@ -25,6 +25,7 @@ from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Re
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
+from ..progress import STAGES
 from .gateway import GatewayError, McpGateway
 from .security import (
     CSRF_COOKIE,
@@ -67,7 +68,7 @@ def build_app(gateway: McpGateway, *, password: str = "", session_hours: int = 1
     env = Environment(loader=FileSystemLoader(HERE / "templates"),
                       autoescape=select_autoescape(["html"]), undefined=ChainableUndefined)
     env.filters.update(when=_when, duration=_duration, sevclass=_sevclass,
-                       pretty=_pretty, scalar=_is_scalar)
+                       pretty=_pretty, scalar=_is_scalar, span=_span)
     env.tests["scalar"] = _is_scalar
     sessions = Sessions(session_hours)
     throttle = LoginThrottle()
@@ -165,13 +166,21 @@ def build_app(gateway: McpGateway, *, password: str = "", session_hours: int = 1
     async def runs_page(request: Request) -> Response:
         """Start a run, and watch the current (or last) one."""
         try:
+            limit = max(1, min(int(request.query_params.get("limit", "25")), 100))
+        except ValueError:
+            limit = 25
+        try:
             progress = await gateway.call("get_run_progress")
             plugins = (await gateway.call("list_source_plugins")).get("sources", [])
+            history = (await gateway.call("list_reports", limit=limit)).get("runs", [])
         except GatewayError as exc:
             return await failure(request, exc)
         return await page(request, "runs.html", progress=progress,
                           sources=[p["name"] for p in plugins if p.get("state") == "enabled"],
-                          busy=request.query_params.get("busy"))
+                          busy=request.query_params.get("busy"), history=history,
+                          limit=limit, stage_view=stage_view,
+                          progress_stages=progress_stages,
+                          sev_order=list(SEVERITY_ORDER))
 
     async def old_live(request: Request) -> Response:
         return RedirectResponse("/runs", status_code=308)
@@ -398,6 +407,43 @@ def _duration(seconds: Any) -> str:
     if h:
         return f"{h}h {m:02d}m"
     return f"{m}m {sec:02d}s" if m else f"{sec}s"
+
+
+def stage_view(run: dict[str, Any]) -> list[tuple[str, str, float | None]]:
+    """(stage, state, seconds) for a stored run, in pipeline order. A stage with a
+    recorded duration is done; for a run that ended with an error, the last stage
+    it reached is the one that failed; stages after that were not run."""
+    stages = run.get("stages") or {}
+    reached = [name for name in STAGES if name in stages]
+    ended = bool(run.get("error") or run.get("finished_at"))
+    out = []
+    for name in STAGES:
+        secs = stages.get(name)
+        if secs is not None:
+            failed = bool(run.get("error")) and reached and name == reached[-1]
+            out.append((name, "failed" if failed else "done", secs))
+        else:
+            out.append((name, "skipped" if ended else "pending", None))
+    return out
+
+
+def progress_stages(progress: dict[str, Any]) -> list[tuple[str, str, float | None]]:
+    """(stage, state, seconds) from the live progress file."""
+    stages = progress.get("stages") or {}
+    return [(name, (stages.get(name) or {}).get("state", "pending"),
+             (stages.get(name) or {}).get("seconds")) for name in STAGES]
+
+
+def _span(start: Any, end: Any) -> str:
+    """Duration between two ISO timestamps, or "" if either is missing."""
+    if not start or not end or isinstance(start, Undefined) or isinstance(end, Undefined):
+        return ""
+    try:
+        a = datetime.fromisoformat(str(start).replace("Z", "+00:00"))
+        b = datetime.fromisoformat(str(end).replace("Z", "+00:00"))
+    except ValueError:
+        return ""
+    return _duration((b - a).total_seconds())
 
 
 def _pretty(value: Any) -> str:

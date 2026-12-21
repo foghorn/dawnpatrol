@@ -69,7 +69,9 @@ class ToolContext:
     def list_reports(self, limit: int = 10) -> dict[str, Any]:
         limit = max(1, min(limit, 100))
         rows = self.store.recent_runs(limit)
-        return {"runs": [_jsonable_run(r) for r in rows]}
+        severities = self.store.finding_severities([r["run_id"] for r in rows])
+        return {"runs": [{**_jsonable_run(r), "findings_by_severity":
+                          severities.get(r["run_id"], {})} for r in rows]}
 
     def get_latest_report(self, format: str = "text") -> dict[str, Any]:
         out = self.settings.output_dir
@@ -388,6 +390,10 @@ def _jsonable_run(row: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for key, value in row.items():
         if key == "stages_json":
+            try:
+                out["stages"] = json.loads(value) if value else {}
+            except ValueError:
+                out["stages"] = {}
             continue
         out[key] = value.isoformat() if hasattr(value, "isoformat") else value
     return out

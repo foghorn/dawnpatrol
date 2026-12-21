@@ -159,6 +159,26 @@ class Store:
             ).mappings().all()
         return [dict(r) for r in rows]
 
+    def finding_severities(self, run_ids: Sequence[str]) -> dict[str, dict[str, int]]:
+        """run_id -> {severity label: number of findings} (suppressed included)."""
+        if not run_ids:
+            return {}
+        out: dict[str, dict[str, int]] = {}
+        with self.engine.connect() as conn:
+            for chunk in _chunks(list(run_ids), 500):
+                rows = conn.execute(
+                    select(S.findings.c.run_id, S.findings.c.severity, func.count())
+                    .where(S.findings.c.run_id.in_(chunk))
+                    .group_by(S.findings.c.run_id, S.findings.c.severity)
+                ).all()
+                for run_id, sev, n in rows:
+                    try:
+                        label = Severity(int(sev or 0)).label()
+                    except ValueError:
+                        label = str(sev)
+                    out.setdefault(run_id, {})[label] = int(n)
+        return out
+
     def last_successful_run(self, before_run_id: str | None = None) -> dict[str, Any] | None:
         stmt = select(S.runs).where(S.runs.c.finished_at.is_not(None))
         if before_run_id:
