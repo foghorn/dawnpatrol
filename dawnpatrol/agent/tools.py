@@ -21,7 +21,7 @@ from typing import Any
 from ..analyzers.baseline import Baseline
 from ..devices import DeviceDirectory
 from ..enrichment.broker import EnrichmentBroker
-from ..models import Signal
+from ..models import Severity, Signal
 from ..profile import Profile
 from ..providers.base import SUBMIT_TOOL, SubmissionRejected, ToolSpec
 from ..query import EventQuery
@@ -43,6 +43,11 @@ FORMAT_CORRECTIONS = 3
 #: Reminders a model gets to submit after ending its turn without calling
 #: submit_analysis, before the run moves on to the next model.
 STOP_REMINDERS = 1
+#: How many times a submission that leaves MEDIUM-or-higher signals unaccounted
+#: for is sent back. After that it is accepted as it is, and the gap is noted.
+COVERAGE_REMINDERS = 1
+COVERAGE_MIN_SEVERITY = Severity.MEDIUM
+_COVERAGE_LIST_MAX = 40
 #: Tool calls left at which each result urges the model to prioritise.
 LOW_BUDGET = 3
 
@@ -87,6 +92,13 @@ class ToolBox:
         self.last_rejected: dict[str, Any] | None = None
         self.last_problems: list[str] = []
         self.stop_reminders = 0
+        #: Off for a reformat, which may only restructure another model's work.
+        self.check_coverage = True
+        self.coverage_reminders = 0
+        #: A valid submission sent back for unaccounted signals: used as the
+        #: analysis if the model does not submit again, so it is never lost.
+        self.held_submission: dict[str, Any] | None = None
+        self.coverage_unaddressed: list[str] = []
 
     # ----- budget ----------------------------------------------------------- #
 
@@ -531,6 +543,15 @@ class ToolBox:
             self.last_rejected = json.loads(json.dumps(args, default=str))
             self.last_problems = list(problems)
         if not problems:
+            uncovered = self.uncovered_signals(args) if self.check_coverage else []
+            if uncovered and self.coverage_reminders < COVERAGE_REMINDERS:
+                self.coverage_reminders += 1
+                self.held_submission = json.loads(json.dumps(args, default=str))
+                log.warning("analysis leaves %d MEDIUM-or-higher signal(s) unaccounted "
+                            "for; asking the model to cover them", len(uncovered))
+                return coverage_reminder([self.signals[s] for s in uncovered])
+            self.coverage_unaddressed = uncovered
+            self.held_submission = None
             log.info("analysis submitted and accepted: %d finding(s), %d recommended "
                      "action(s)", len(args.get("findings") or []),
                      len(args.get("recommended_actions") or []))
@@ -545,6 +566,39 @@ class ToolBox:
                     "correction %d of %d: %s", self.format_corrections,
                     FORMAT_CORRECTIONS, "; ".join(problems[:3]))
         return format_correction(problems, with_schema=self.format_corrections == 1)
+
+
+    def uncovered_signals(self, args: dict[str, Any]) -> list[str]:
+        """Ids of this run's MEDIUM-or-higher signals (canaries aside) that no
+        finding or trend note in ``args`` cites, highest severity first."""
+        cited: set[str] = set()
+        for key in ("findings", "trend_notes"):
+            for item in args.get(key) or []:
+                if isinstance(item, dict):
+                    cited.update(str(s) for s in item.get("signal_ids") or [])
+        missing = [s for s in self.signals.values()
+                   if not s.is_canary and s.severity_hint >= COVERAGE_MIN_SEVERITY
+                   and s.id not in cited]
+        missing.sort(key=lambda s: (-int(s.severity_hint), s.id))
+        return [s.id for s in missing]
+
+
+def coverage_reminder(signals: list[Signal]) -> str:
+    """The follow-up for an analysis that leaves significant signals unexplained."""
+    shown = signals[:_COVERAGE_LIST_MAX]
+    lines = [f"- {s.id} [{s.severity_hint.label()}] {s.title}" for s in shown]
+    if len(signals) > len(shown):
+        lines.append(f"- ... and {len(signals) - len(shown)} more")
+    return (
+        f"Your analysis was not recorded yet. It leaves {len(signals)} MEDIUM-or-higher "
+        f"signal(s) unaccounted for - no finding or trend note cites them, so the "
+        f"reader cannot tell whether they were checked:\n" + "\n".join(lines) + "\n\n"
+        f"Account for each one: cite it in the finding it belongs to, or add a finding "
+        f"for it - INFO when it is expected or harmless, saying why. Related signals "
+        f"can share one finding. You may investigate further first. Then call "
+        f"{SUBMIT_TOOL} again with the complete analysis, everything from your "
+        f"previous submission included."
+    )
 
 
 def _args_summary(args: dict[str, Any], limit: int = 160) -> str:

@@ -72,7 +72,7 @@ terminal tool (or returns its analysis as content), pass the arguments to that s
 | Handler result | What the provider does |
 |---|---|
 | `None` | Accepted: set `run.analysis` and return. |
-| text | A format correction: send it back as that call's tool result (or, for an analysis returned as content, as a user message) and keep looping. |
+| text | A format correction, or a one-time request to account for MEDIUM-or-higher signals no finding cites: send it back as that call's tool result (or, for an analysis returned as content, as a user message) and keep looping. |
 | raises `SubmissionRejected` | Set `run.error` to its message and return; the runner tries the next model. |
 
 The harness's handler accepts an analysis only when it matches `ANALYSIS_SCHEMA`

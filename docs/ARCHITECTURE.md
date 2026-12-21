@@ -777,6 +777,19 @@ building the report from an accepted analysis still fails, the run degrades to t
 statistics-only report with the error in a data-quality note rather than producing
 nothing.
 
+**Signal coverage.** An analysis that passes the format check is also checked for
+coverage: every MEDIUM-or-higher signal of the run (canaries aside) must be cited by a
+finding or a trend note, so the reader can always tell a significant signal was looked
+at - an expected one gets an INFO finding saying why. The first submission that leaves
+some uncited is sent back once (`COVERAGE_REMINDERS`), listing them, and the model may
+investigate before submitting again; the second submission is accepted whatever it
+covers, with any remaining gap named in a data-quality note. The sent-back analysis is
+held meanwhile: if the model never resubmits, that earlier, valid analysis is used
+rather than the run failing. A reformat (§9) is never sent back for coverage - it may
+only restructure another model's work. Weaker models skipped this most: in one test a
+local model left two HIGH "web shell" signals (a documented plugin self-test)
+unmentioned, where the same model had explained them the night before.
+
 ```jsonc
 {
   "executive_summary": "string, 2-3 sentences",

@@ -278,3 +278,66 @@ def test_a_corrected_analysis_is_accepted_after_the_follow_up(store, profile):
     toolbox = _toolbox(store, profile)
     assert toolbox.check_submission(STRING_ACTIONS) is not None
     assert toolbox.check_submission(VALID_ANALYSIS) is None
+
+
+# --------------------------------------------------------------------------- #
+# Submission coverage: MEDIUM-or-higher signals must be accounted for
+# --------------------------------------------------------------------------- #
+
+def _sig(sid, sev, canary=False):
+    from dawnpatrol.models import Severity, Signal
+    return Signal(id=sid, analyzer="t", title=f"title of {sid}", taxonomy="t",
+                  severity_hint=Severity[sev], is_canary=canary)
+
+
+def _analysis(*cited, trend=()):
+    return {
+        "executive_summary": "x",
+        "findings": [{"title": "f", "severity": "INFO", "confidence": "high",
+                      "taxonomy": "t", "zone": "lan", "signal_ids": list(cited),
+                      "evidence_kinds": ["local_behavior"], "what": "w", "why": "y",
+                      "not_this": "n", "action": "a"}],
+        "trend_notes": [{"kind": "RECURRING", "text": "t", "signal_ids": list(trend)}],
+        "recommended_actions": [],
+        "section_narratives": {},
+        "data_quality_notes": [],
+    }
+
+
+def _coverage_box(store, profile):
+    box = _toolbox(store, profile)
+    box.signals = {s.id: s for s in [
+        _sig("high.1", "HIGH"), _sig("med.1", "MEDIUM"), _sig("low.1", "LOW"),
+        _sig("info.1", "INFO"), _sig("canary.1", "HIGH", canary=True)]}
+    return box
+
+
+def test_an_analysis_leaving_significant_signals_uncited_is_sent_back_once(store, profile):
+    box = _coverage_box(store, profile)
+    reply = box.check_submission(_analysis("high.1"))
+    assert reply and "med.1" in reply and "[MEDIUM] title of med.1" in reply
+    assert "high.1" not in reply.split("unaccounted")[1], "cited signals are not listed"
+    for quiet in ("low.1", "info.1", "canary.1"):
+        assert quiet not in reply, "LOW, INFO and canary signals never trigger it"
+    assert box.held_submission is not None, "the valid analysis is kept meanwhile"
+    assert box.check_submission(_analysis("high.1", "med.1")) is None
+    assert box.coverage_unaddressed == [] and box.held_submission is None
+
+
+def test_a_trend_note_citation_counts_as_accounted_for(store, profile):
+    box = _coverage_box(store, profile)
+    assert box.check_submission(_analysis("high.1", trend=["med.1"])) is None
+    assert box.coverage_reminders == 0
+
+
+def test_a_second_submission_is_accepted_even_if_still_incomplete(store, profile):
+    box = _coverage_box(store, profile)
+    assert box.check_submission(_analysis()) is not None
+    assert box.check_submission(_analysis("med.1")) is None, "only one reminder"
+    assert box.coverage_unaddressed == ["high.1"]
+
+
+def test_a_reformat_is_never_sent_back_for_coverage(store, profile):
+    box = _coverage_box(store, profile)
+    box.check_coverage = False
+    assert box.check_submission(_analysis()) is None

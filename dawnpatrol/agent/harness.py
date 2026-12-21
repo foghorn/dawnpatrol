@@ -222,6 +222,31 @@ class Harness:
                 + "; ".join(f"{t.name}: {t.detail}" for t in failed_tools[:3])
             )
 
+        if toolbox.coverage_reminders:
+            if run.ok and not toolbox.coverage_unaddressed:
+                result.notes.append(
+                    "the model's first analysis left MEDIUM-or-higher signals "
+                    "unaccounted for; it was sent back once and accounted for all of them"
+                )
+            elif run.ok or toolbox.held_submission is not None:
+                left = (toolbox.coverage_unaddressed if run.ok
+                        else toolbox.uncovered_signals(toolbox.held_submission or {}))
+                result.notes.append(
+                    f"{len(left)} MEDIUM-or-higher signal(s) are not covered by any "
+                    f"finding even after the model was asked to account for them: "
+                    + ", ".join(left[:10]) + (" ..." if len(left) > 10 else "")
+                )
+        if not run.ok and toolbox.held_submission is not None:
+            # The model was sent back for coverage and never resubmitted; its
+            # earlier analysis passed the format check, so it stands.
+            log.warning("model did not resubmit after the coverage reminder; using its "
+                        "earlier analysis")
+            result.notes.append(
+                "the model did not resubmit after being asked to cover more signals; "
+                "its earlier, complete analysis is used"
+            )
+            result.analysis = toolbox.held_submission
+            return result
         if not run.ok:
             result.error = run.error or "provider returned no analysis"
             if toolbox.last_rejected is not None:
@@ -257,6 +282,7 @@ class Harness:
                           profile=self.profile, baseline=baseline, broker=self.broker,
                           signals=signals, run_id=ctx.run_id, max_calls=0,
                           devices=ctx.devices)
+        toolbox.check_coverage = False
         body = json.dumps(attempt, indent=1, ensure_ascii=False, default=str)
         user_message = (
             f"The analysis below was written by {author} and rejected for these "

@@ -223,6 +223,15 @@ def test_every_model_failing_degrades_and_names_each_failure(fallback_runner, mo
 # --------------------------------------------------------------------------- #
 
 
+def _submit(tool, args):
+    """Submit as a model would: a coverage reminder (MEDIUM-or-higher signals
+    left uncited) is answered by submitting again. Returns the final reply."""
+    out = tool.handler(args)
+    if out and "unaccounted for" in out:
+        out = tool.handler(args)
+    return out
+
+
 class SloppyProvider(Provider):
     """Submits recommended_actions as plain strings, the way a weaker model
     does, through the real submit tool's check. ``fixes`` decides whether it
@@ -237,9 +246,9 @@ class SloppyProvider(Provider):
         bad = {**GOOD_ANALYSIS, "recommended_actions": ["Block 203.0.113.45"]}
         run = AgentRun(usage=TokenUsage(calls=1))
         try:
-            if submit.handler(bad) is None:
+            if _submit(submit, bad) is None:
                 run.analysis = bad
-            elif self.fixes and submit.handler(GOOD_ANALYSIS) is None:
+            elif self.fixes and _submit(submit, GOOD_ANALYSIS) is None:
                 run.analysis = GOOD_ANALYSIS
             else:
                 while submit.handler(bad) is not None:
@@ -313,7 +322,7 @@ def test_findings_sent_as_json_text_are_used_without_a_correction(sloppy_runner,
                   tools, max_turns, on_turn=None):
         submit = next(t for t in tools if t.terminal)
         args = {**GOOD_ANALYSIS, "findings": json.dumps(GOOD_ANALYSIS["findings"])}
-        assert submit.handler(args) is None
+        assert _submit(submit, args) is None
         return AgentRun(analysis=args, usage=TokenUsage(calls=1))
 
     monkeypatch.setattr(SloppyProvider, "run_agent", run_agent)
@@ -330,7 +339,7 @@ def test_a_model_reminded_to_submit_is_used_and_noted(sloppy_runner, monkeypatch
                   tools, max_turns, on_turn=None):
         submit = next(t for t in tools if t.terminal)
         assert submit.on_stop() is not None, "the first stop earns a reminder"
-        assert submit.handler(GOOD_ANALYSIS) is None
+        assert _submit(submit, GOOD_ANALYSIS) is None
         return AgentRun(analysis=GOOD_ANALYSIS, usage=TokenUsage(calls=2))
 
     monkeypatch.setattr(SloppyProvider, "run_agent", run_agent)
@@ -401,7 +410,7 @@ def test_a_run_logs_its_progress_stage_by_stage(runner, monkeypatch, caplog):
                   tools, max_turns, on_turn=None):
         by_name = {t.name: t for t in tools}
         by_name["describe_schema"].handler({})
-        assert by_name["submit_analysis"].handler(dict(StubProvider.analysis)) is None
+        assert _submit(by_name["submit_analysis"], dict(StubProvider.analysis)) is None
         return AgentRun(analysis=StubProvider.analysis, usage=TokenUsage(calls=1), turns=1)
 
     monkeypatch.setattr(StubProvider, "run_agent", run_agent)
@@ -811,3 +820,51 @@ def test_a_failed_run_can_be_reanalysed_from_its_stored_data(runner, settings, s
 def test_reanalysing_an_unknown_run_is_a_clear_error(runner):
     out = runner.reanalyze("20260101T000000Z-nope00")
     assert out.error and "no run" in out.error and out.report is None
+
+
+# --------------------------------------------------------------------------- #
+# Coverage reminder, end to end
+# --------------------------------------------------------------------------- #
+
+def _toolbox_and_signals(tools):
+    submit = next(t for t in tools if t.terminal)
+    box = submit.handler.__self__
+    return box, [s for s in box.signals.values() if not s.is_canary]
+
+
+def test_a_model_sent_back_for_coverage_that_covers_everything_is_noted(runner, monkeypatch):
+    def run_agent(self, *, system_static, system_context, user_message,
+                  tools, max_turns, on_turn=None):
+        submit = next(t for t in tools if t.terminal)
+        box, _ = _toolbox_and_signals(tools)
+        first = {**GOOD_ANALYSIS, "findings": [{**GOOD_ANALYSIS["findings"][0],
+                                                "signal_ids": []}]}
+        uncovered = box.uncovered_signals(first)
+        assert uncovered, "the fixture run must have a MEDIUM-or-higher signal"
+        assert submit.handler(first) is not None
+        fixed = {**GOOD_ANALYSIS, "findings": [{**GOOD_ANALYSIS["findings"][0],
+                                                "signal_ids": uncovered}]}
+        assert submit.handler(fixed) is None
+        return AgentRun(analysis=fixed, usage=TokenUsage(calls=2))
+
+    monkeypatch.setattr(StubProvider, "run_agent", run_agent)
+    report = runner.run().report
+    assert not report.degraded
+    assert any("sent back once and accounted for all of them" in n for n in report.data_quality)
+
+
+def test_a_model_that_never_resubmits_after_the_reminder_keeps_its_analysis(runner, monkeypatch):
+    def run_agent(self, *, system_static, system_context, user_message,
+                  tools, max_turns, on_turn=None):
+        submit = next(t for t in tools if t.terminal)
+        box, _ = _toolbox_and_signals(tools)
+        assert box.uncovered_signals(GOOD_ANALYSIS), "fixture needs another MEDIUM+ signal"
+        assert submit.handler(GOOD_ANALYSIS) is not None
+        return AgentRun(usage=TokenUsage(calls=2), error="model stopped")
+
+    monkeypatch.setattr(StubProvider, "run_agent", run_agent)
+    report = runner.run().report
+    assert not report.degraded and not report.analysis_failed
+    assert report.finding_count >= 1
+    assert any("its earlier, complete analysis is used" in n for n in report.data_quality)
+    assert any("not covered by any finding even after" in n for n in report.data_quality)
