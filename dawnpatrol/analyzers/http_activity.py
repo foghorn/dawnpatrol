@@ -187,31 +187,47 @@ def _is_failure_page(size: int, usual: dict[str, Any]) -> bool:
 
 def login_outcome(posts: list[dict], client_items: list[dict],
                   failure_sizes: dict[tuple[str, str], dict[str, Any]]) -> dict[str, Any]:
-    """What happened to a client's login attempts, from the access log alone.
+    """What happened to login attempts, from the access log alone.
 
     Counts each answer by meaning, compares 200s with the site's failure page,
-    checks whether the client went on to load admin pages (what a successful
-    login almost always does next), and how the attempts ended.
+    checks whether a client that got in went on to load admin pages (what a
+    successful login almost always does next), and how the attempts ended.
+
+    A 302 only counts as a possible success for a client that also failed at
+    least once - one that was guessing. A client whose every attempt got in
+    (someone typing their own password, on a day others attack the site) is
+    counted separately as ``logged_in_without_failing``.
     """
-    counts: Counter = Counter()
+    classes: list[str] = []
     unusual: list[dict] = []
     for x in posts:
         if x["status"] == 200:
             usual = failure_sizes.get((x["domain"] or "?", x["path"].split("?", 1)[0]))
             size = x["pkt_len"] or 0
             if usual and _is_failure_page(size, usual):
-                counts["failed"] += 1
+                classes.append("failed")
             elif usual:
-                counts["unusual_200"] += 1
+                classes.append("unusual_200")
                 unusual.append(x)
             else:
-                counts["answered_200_no_baseline"] += 1
+                classes.append("answered_200_no_baseline")
         else:
-            counts[_status_class(x["status"])] += 1
+            classes.append(_status_class(x["status"]))
+    guessing = {x["src_ip"] for x, c in zip(posts, classes, strict=True)
+                if c != "possible_success"}
+    counts: Counter = Counter()
+    winners: Counter = Counter()
+    for x, c in zip(posts, classes, strict=True):
+        if c == "possible_success" and x["src_ip"] not in guessing:
+            c = "logged_in_without_failing"
+        elif c == "possible_success":
+            winners[x["src_ip"]] += 1
+        counts[c] += 1
     first = min(x["ts"] for x in posts)
     sites = {x["domain"] for x in posts}
     admin_after = [x for x in client_items
-                   if x["ts"] >= first and x["domain"] in sites and ADMIN.search(x["path"])
+                   if x["src_ip"] in winners
+                   and x["ts"] >= first and x["domain"] in sites and ADMIN.search(x["path"])
                    and 200 <= x["status"] < 300 and not STATIC.search(x["path"])
                    and not LOGIN.search(x["path"])]
     last = sorted(posts, key=lambda x: x["ts"])[-10:]
@@ -221,7 +237,8 @@ def login_outcome(posts: list[dict], client_items: list[dict],
                           for (site, _p), v in failure_sizes.items() if site in sites
                           for lo, hi in (v["clusters"] or [(v["median"], v["median"])])})
     # A client that got in stops guessing; one that keeps going did not.
-    notable = [x for x in posts if x["status"] in (302, 303)] + unusual
+    notable = [x for x in posts if x["status"] in (302, 303) and x["src_ip"] in winners]
+    notable += unusual
     after = 0
     if notable:
         last_notable = max(x["ts"] for x in notable)
@@ -230,6 +247,7 @@ def login_outcome(posts: list[dict], client_items: list[dict],
         "attempts": len(posts),
         "outcomes": dict(counts),
         "possible_successes": counts.get("possible_success", 0),
+        "possible_success_clients": [c for c, _n in winners.most_common(5)],
         "admin_pages_loaded_after": len(admin_after),
         "first_admin_page_after": (admin_after[0]["path"][:120] if admin_after else None),
         "ended_with": ended,
@@ -244,18 +262,23 @@ def login_outcome(posts: list[dict], client_items: list[dict],
 def outcome_phrase(o: dict[str, Any], *, many_clients: bool = False) -> str:
     """Short title text for an outcome (``many_clients`` for a spray, where later
     attempts may come from other addresses)."""
+    who = ", ".join(o.get("possible_success_clients") or [])
+    who = f" from {who}" if who and many_clients else ""
     if o["possible_successes"] and o["admin_pages_loaded_after"]:
-        return "POSSIBLE SUCCESS: a 302 and admin pages loaded after"
+        return f"POSSIBLE SUCCESS{who}: a 302 and admin pages loaded after"
     kept = o.get("attempts_after_last_302_or_unusual")
     tail = ((f"; the attack continued for {kept} more attempts" if many_clients
              else f"; it kept trying {kept} more times") if kept else "")
     if o["possible_successes"]:
-        return (f"{o['possible_successes']} answered 302 (possible success), no admin "
-                f"pages after{tail}")
+        return (f"{o['possible_successes']} answered 302 (possible success{who}), no "
+                f"admin pages after{tail}")
     parts = [f"{n} {label}" for key, label in (
         ("blocked_by_firewall", "blocked"), ("refused", "refused"), ("failed", "failed"),
         ("redirected_before_login", "redirected before login"),
         ("unusual_200", "unusual 200s")) if (n := o["outcomes"].get(key))]
+    clean = o["outcomes"].get("logged_in_without_failing")
+    if clean:
+        parts.append(f"{clean} login(s) by clients that never failed")
     return "none got in" + (f" ({', '.join(parts)}{tail})" if parts else "")
 
 

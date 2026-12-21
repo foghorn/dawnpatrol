@@ -709,3 +709,26 @@ def test_a_client_that_keeps_guessing_after_an_odd_answer_did_not_get_in(env, st
     sig = _bruteforce(_tax(_analyze(store, profile, window, lines)), a)
     assert sig.evidence["outcome"]["attempts_after_last_302_or_unusual"] == 15
     assert "it kept trying 15 more times" in sig.title
+
+
+def test_a_spray_does_not_count_the_owners_own_login_as_a_possible_success(env, store,
+                                                                           profile, window):
+    """Someone typing their own password on a day others spray the site is not
+    the spray getting in: only a client that also failed counts."""
+    lines = [(f"192.0.2.{c}", LOGIN, 200, 4439, {}) for c in range(1, 36)]
+    lines += [("198.51.100.9", LOGIN, 302, 0, {}),                    # the owner
+              ("198.51.100.9", "GET /wp-admin/ HTTP/1.1", 200, 52000, {})]
+    (spray,) = _tax(_analyze(store, profile, window, lines))["web.login_spray"]
+    o = spray.evidence["outcome"]
+    assert o["possible_successes"] == 0 and o["admin_pages_loaded_after"] == 0
+    assert o["outcomes"]["logged_in_without_failing"] == 1
+    assert "none got in" in spray.title and "1 login(s) by clients that never failed" in spray.title
+
+
+def test_a_spray_names_the_guessing_client_that_got_in(env, store, profile, window):
+    lines = [(f"192.0.2.{c}", LOGIN, 200, 4439, {}) for c in range(1, 36)]
+    lines += [("192.0.2.5", LOGIN, 302, 0, {}),
+              ("192.0.2.5", "GET /wp-admin/ HTTP/1.1", 200, 52000, {})]
+    (spray,) = _tax(_analyze(store, profile, window, lines))["web.login_spray"]
+    assert spray.evidence["outcome"]["possible_success_clients"] == ["192.0.2.5"]
+    assert "POSSIBLE SUCCESS from 192.0.2.5" in spray.title
