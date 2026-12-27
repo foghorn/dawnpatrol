@@ -197,6 +197,20 @@ encoded here:
 overridable via `DAWNPATROL_SOURCE_PIHOLE_MAX_WINDOW_HOURS` for a deployment that retains
 more.
 
+**More than one Pi-hole.** `DAWNPATROL_SOURCE_PIHOLE_EXTRA=second` names further servers,
+each with its own `DAWNPATROL_SOURCE_PIHOLE_SECOND_URL` and `..._SECOND_PASSWORD`
+(`_TIMEOUT` and `_VERIFY_TLS` default to the main server's). They all feed the one
+`pihole_dns` source:
+
+- Query ids are only unique within one Pi-hole, so an extra server's dedup keys include
+  its name, and its events carry `raw["resolver"]` (its name) so you can tell which
+  resolver answered. The main server's events and keys are unchanged.
+- One server failing (bad password, unreachable) is an error prefixed with its name;
+  the other servers' data is still collected.
+- The source's window is the broadest coverage any server gave. A newly installed
+  Pi-hole with an hour of history does not shorten the window the main one covers; its
+  short retention is a note instead.
+
 - **Every distinct client IP also feeds the cross-source device directory**, tagged with
   a `dns-client` role and a name if Pi-hole resolved one. Pi-hole never reports
   hardware or OS - only a client IP, occasionally with a name - but that is still a

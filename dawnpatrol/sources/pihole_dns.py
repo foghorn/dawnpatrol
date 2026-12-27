@@ -26,11 +26,23 @@ internal investigation agent sees a summary of every run.
 blocked ones - ``NXDOMAIN``/``FORWARDED``/``CACHE``/etc. otherwise. This is
 what ``dns_anomalies.py``'s NXDOMAIN-rate outlier reads; ``blocked`` remains
 the only authority on whether a query was actually blocked.
+
+More than one Pi-hole. ``DAWNPATROL_SOURCE_PIHOLE_URL``/``_PASSWORD`` configure
+the main one. ``DAWNPATROL_SOURCE_PIHOLE_EXTRA`` names further servers, each
+with its own ``DAWNPATROL_SOURCE_PIHOLE_<NAME>_URL`` and ``_PASSWORD`` (and
+optionally ``_TIMEOUT``/``_VERIFY_TLS``, which default to the main server's).
+All of them feed this one source. An extra server's events carry
+``raw["resolver"]`` = its name, and its name in their dedup keys, because
+query ids are only unique within one Pi-hole. The main server's events are
+unchanged. One server failing does not lose the others' data, and a server
+with short retention (a new one) does not shorten the window the others cover.
 """
 
 from __future__ import annotations
 
 import logging
+import re
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
@@ -39,7 +51,7 @@ import httpx
 from ..context import RunContext
 from ..devices import DeviceDirectory
 from ..models import UTC, CollectionResult, Event, EventKind, Probe, Window
-from ..secrets import read_bool, read_env, read_int, read_secret
+from ..secrets import read_bool, read_env, read_int, read_list, read_secret
 from .base import Source
 
 log = logging.getLogger(__name__)
@@ -54,6 +66,26 @@ BLOCKED_STATUSES = frozenset({
 
 #: Transient; excluded from block-rate denominators.
 TRANSIENT_STATUSES = frozenset({"IN_PROGRESS"})
+
+ENV = "DAWNPATROL_SOURCE_PIHOLE_"
+
+_NAME = re.compile(r"^[a-z0-9_]+$")
+
+
+@dataclass(frozen=True)
+class PiholeServer:
+    """One Pi-hole. ``name`` is empty for the main server."""
+
+    name: str
+    base_url: str
+    password: str
+    timeout: int
+    verify_tls: bool
+
+    @property
+    def prefix(self) -> str:
+        """Prefix for this server's notes and errors; none for the main one."""
+        return f"{self.name}: " if self.name else ""
 
 
 class PiholeDNSSource(Source):
@@ -89,13 +121,32 @@ class PiholeDNSSource(Source):
         if max_hours > 0:
             self.max_window_hours = max_hours
 
-    def _client(self) -> httpx.Client:
-        return httpx.Client(timeout=self.timeout, verify=self.verify_tls)
+    def servers(self) -> list[PiholeServer]:
+        """The main server, then every one named in ``..._PIHOLE_EXTRA``."""
+        found = [PiholeServer("", self.base_url, self.password, self.timeout, self.verify_tls)]
+        for raw_name in read_list(f"{ENV}EXTRA"):
+            name = raw_name.lower()
+            if not _NAME.match(name):
+                raise ValueError(f"{ENV}EXTRA: server name {raw_name!r} must be letters, "
+                                 f"digits and underscores")
+            p = f"{ENV}{name.upper()}_"
+            found.append(PiholeServer(
+                name=name,
+                base_url=(read_env(f"{p}URL", "") or "").rstrip("/"),
+                password=read_secret(f"{p}PASSWORD").get(),
+                timeout=read_int(f"{p}TIMEOUT", self.timeout),
+                verify_tls=read_bool(f"{p}VERIFY_TLS", self.verify_tls),
+            ))
+        return found
+
+    def _client(self, server: PiholeServer | None = None) -> httpx.Client:
+        server = server or self.servers()[0]
+        return httpx.Client(timeout=server.timeout, verify=server.verify_tls)
 
     # ----- auth -------------------------------------------------------------- #
 
-    def _authenticate(self, client: httpx.Client) -> str:
-        resp = client.post(f"{self.base_url}/auth", json={"password": self.password})
+    def _authenticate(self, client: httpx.Client, server: PiholeServer) -> str:
+        resp = client.post(f"{server.base_url}/auth", json={"password": server.password})
         resp.raise_for_status()
         data = _decode(resp)
         sid = (data.get("session") or {}).get("sid")
@@ -103,9 +154,9 @@ class PiholeDNSSource(Source):
             raise RuntimeError("authentication returned no session id")
         return sid
 
-    def _logout(self, client: httpx.Client, sid: str) -> None:
+    def _logout(self, client: httpx.Client, server: PiholeServer, sid: str) -> None:
         try:
-            client.request("DELETE", f"{self.base_url}/auth", headers={"sid": sid})
+            client.request("DELETE", f"{server.base_url}/auth", headers={"sid": sid})
         except Exception:  # noqa: BLE001 - best effort
             pass
 
@@ -114,24 +165,50 @@ class PiholeDNSSource(Source):
     def collect(self, window: Window, ctx: RunContext) -> CollectionResult:
         effective = self.effective_window(window)
         result = CollectionResult(source=self.name, window=effective, requested_window=window)
+        covered: list[float] = []
+        total = 0
+        for server in self.servers():
+            got = self._collect_server(server, effective, result, ctx)
+            if got is not None:
+                start, reported = got
+                covered.append(start)
+                total += reported
+        if covered:
+            result.reported_total = total
+            # The broadest coverage any server gave: a new Pi-hole with an
+            # hour of history must not shorten the window the others cover.
+            start = min(covered)
+            if start > effective.start.timestamp():
+                result.window = Window(start=datetime.fromtimestamp(start, UTC),
+                                       end=effective.end)
+        return result
 
-        if not self.base_url or not self.password:
-            result.errors.append("Pi-hole URL or password not configured")
-            return result
+    def _collect_server(self, server: PiholeServer, effective: Window,
+                        result: CollectionResult,
+                        ctx: RunContext | None) -> tuple[float, int] | None:
+        """Pull one server's queries into ``result``.
+
+        Returns (start of the history it covered, its recordsFiltered), or None
+        if nothing usable came back.
+        """
+        tag = server.prefix
+        if not server.base_url or not server.password:
+            result.errors.append(f"{tag}Pi-hole URL or password not configured")
+            return None
 
         start_ts = int(effective.start.timestamp())
         end_ts = int(effective.end.timestamp())
 
-        with self._client() as client:
+        with self._client(server) as client:
             try:
-                sid = self._authenticate(client)
+                sid = self._authenticate(client, server)
             except Exception as exc:  # noqa: BLE001
-                result.errors.append(f"authentication failed: {type(exc).__name__}: {exc}")
-                return result
+                result.errors.append(f"{tag}authentication failed: {type(exc).__name__}: {exc}")
+                return None
             try:
                 headers = {"sid": sid}
                 probe = client.get(
-                    f"{self.base_url}/queries",
+                    f"{server.base_url}/queries",
                     params={"from": start_ts, "until": end_ts, "length": 1},
                     headers=headers,
                 )
@@ -140,23 +217,22 @@ class PiholeDNSSource(Source):
                 total = int(meta.get("recordsFiltered") or 0)  # not recordsTotal
                 earliest = meta.get("earliest_timestamp")
 
+                covered_from = float(start_ts)
                 if earliest and float(earliest) > start_ts:
-                    available = (end_ts - float(earliest)) / 3600.0
-                    result.window = Window(
-                        start=datetime.fromtimestamp(float(earliest), UTC),
-                        end=effective.end,
-                    )
+                    covered_from = float(earliest)
+                    available = (end_ts - covered_from) / 3600.0
                     result.notes.append(
-                        f"retention limit: {available:.2f}h of history available "
+                        f"{tag}retention limit: {available:.2f}h of history available "
                         f"against a {effective.hours:.0f}h request. Known limit, "
                         f"not a collection failure."
                     )
 
                 seen: dict[int, dict[str, Any]] = {}
                 offset = 0
+                pages = 0
                 while offset < total:
                     resp = client.get(
-                        f"{self.base_url}/queries",
+                        f"{server.base_url}/queries",
                         params={"from": start_ts, "until": end_ts,
                                 "length": self.PAGE_SIZE, "start": offset},
                         headers=headers,
@@ -165,6 +241,7 @@ class PiholeDNSSource(Source):
                     payload = _decode(resp)
                     batch = payload.get("queries") or []
                     result.pages += 1
+                    pages += 1
                     if not batch:
                         break
                     before = len(seen)
@@ -177,28 +254,30 @@ class PiholeDNSSource(Source):
                         # signature. Stop rather than spin.
                         result.complete = False
                         result.errors.append(
-                            f"pagination stalled at offset {offset}: a full page "
+                            f"{tag}pagination stalled at offset {offset}: a full page "
                             f"produced no new record ids"
                         )
                         break
                     offset += len(batch)
-                    if result.pages > 200:
+                    if pages > 200:
                         result.complete = False
-                        result.errors.append("pagination exceeded 200 pages; aborted")
+                        result.errors.append(f"{tag}pagination exceeded 200 pages; aborted")
                         break
 
-                result.reported_total = total
-                result.events = [self._normalize(q) for q in seen.values()]
-                result.events = [e for e in result.events if e is not None]
+                events = [self._normalize(q, server) for q in seen.values()]
+                events = [e for e in events if e is not None]
+                result.events.extend(events)
+                if server.name:
+                    result.notes.append(f"{tag}{len(events)} queries")
                 if ctx is not None:
                     self._populate_device_directory(ctx.devices, seen.values())
+                return covered_from, total
             except Exception as exc:  # noqa: BLE001
-                result.errors.append(f"{type(exc).__name__}: {exc}")
+                result.errors.append(f"{tag}{type(exc).__name__}: {exc}")
                 result.complete = False
+                return None
             finally:
-                self._logout(client, sid)
-
-        return result
+                self._logout(client, server, sid)
 
     def _populate_device_directory(self, devices: DeviceDirectory,
                                    queries: Any) -> None:
@@ -227,7 +306,8 @@ class PiholeDNSSource(Source):
 
     # ----- normalization -------------------------------------------------------- #
 
-    def _normalize(self, q: dict[str, Any]) -> Event | None:
+    def _normalize(self, q: dict[str, Any],
+                   server: PiholeServer | None = None) -> Event | None:
         raw_ts = q.get("time")
         if raw_ts is None:
             return None
@@ -252,11 +332,15 @@ class PiholeDNSSource(Source):
         if isinstance(upstream, dict):
             upstream = upstream.get("name") or upstream.get("ip")
 
+        extra = server is not None and bool(server.name)
         return Event(
             ts=ts,
             source=self.name,
             kind=EventKind.DNS,
-            dedup_key=Event.make_dedup_key(self.name, q.get("id")),
+            # Query ids are per Pi-hole: an extra server's need its name. The
+            # main server's keys are unchanged.
+            dedup_key=(Event.make_dedup_key(self.name, server.name, q.get("id")) if extra
+                       else Event.make_dedup_key(self.name, q.get("id"))),
             domain=domain,
             qtype=(q.get("type") or None),
             blocked=status in BLOCKED_STATUSES,
@@ -267,6 +351,7 @@ class PiholeDNSSource(Source):
             # whether Pi-hole actually blocked the query.
             block_reason=status or None,
             upstream=str(upstream) if upstream else None,
+            raw={"resolver": server.name} if extra else {},
             **self.assign_zones(client_ip=str(client_ip) if client_ip else None),
         )
 
@@ -274,14 +359,21 @@ class PiholeDNSSource(Source):
 
     def self_test(self, ctx: RunContext) -> list[Probe]:
         probes: list[Probe] = []
-        if not self.base_url or not self.password:
-            return [Probe(name="config", request="(none)", ok=False,
+        for server in self.servers():
+            probes.extend(self._self_test_server(server, ctx))
+        return probes
+
+    def _self_test_server(self, server: PiholeServer, ctx: RunContext) -> list[Probe]:
+        tag = f"{server.name}:" if server.name else ""
+        probes: list[Probe] = []
+        if not server.base_url or not server.password:
+            return [Probe(name=f"{tag}config", request="(none)", ok=False,
                           detail="URL or password missing")]
-        with self._client() as client:
+        with self._client(server) as client:
             try:
-                sid = self._authenticate(client)
+                sid = self._authenticate(client, server)
             except Exception as exc:  # noqa: BLE001
-                return [Probe(name="auth", request="POST /auth", ok=False,
+                return [Probe(name=f"{tag}auth", request="POST /auth", ok=False,
                               detail=f"{type(exc).__name__}: {exc}")]
             headers = {"sid": sid}
             try:
@@ -292,20 +384,21 @@ class PiholeDNSSource(Source):
                 ):
                     path = "/stats/summary" if params is None else "/queries"
                     try:
-                        resp = client.get(f"{self.base_url}{path}", params=params, headers=headers)
+                        resp = client.get(f"{server.base_url}{path}", params=params,
+                                          headers=headers)
                         payload = _decode(resp)
                         records = payload.get("recordsFiltered")
                         if records is None:
                             queries = payload.get("queries")
                             records = queries.get("total") if isinstance(queries, dict) else None
-                        probes.append(Probe(name=name, request=path,
+                        probes.append(Probe(name=f"{tag}{name}", request=path,
                                             ok=resp.status_code == 200,
                                             status=resp.status_code, records=records))
                     except Exception as exc:  # noqa: BLE001
-                        probes.append(Probe(name=name, request=path, ok=False,
+                        probes.append(Probe(name=f"{tag}{name}", request=path, ok=False,
                                             detail=f"{type(exc).__name__}: {exc}"))
             finally:
-                self._logout(client, sid)
+                self._logout(client, server, sid)
         return probes
 
     def extra_health_notes(self, result: CollectionResult) -> list[str]:

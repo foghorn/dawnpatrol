@@ -1020,7 +1020,7 @@ def test_pihole_collect_registers_dns_clients_by_ip(pihole, monkeypatch, window)
         return httpx.Response(200, json={})
 
     monkeypatch.setattr(pihole, "_client",
-                        lambda: httpx.Client(transport=httpx.MockTransport(handler)))
+                        lambda *a: httpx.Client(transport=httpx.MockTransport(handler)))
     ctx = _FakeCtx()
     pihole.collect(window, ctx=ctx)
 
@@ -1029,6 +1029,94 @@ def test_pihole_collect_registers_dns_clients_by_ip(pihole, monkeypatch, window)
     assert device.hostname == "kids-ipad"
     assert "pihole_dns" in device.sources
     assert "dns-client" in device.roles
+
+
+def _two_piholes(pihole, monkeypatch, *, second_auth_ok=True, second_earliest=None,
+                 window=None):
+    """A main Pi-hole and an extra one called "pi" that both hold query id 1."""
+    import httpx
+
+    monkeypatch.setenv("DAWNPATROL_SOURCE_PIHOLE_URL", "http://main.example/api")
+    monkeypatch.setenv("DAWNPATROL_SOURCE_PIHOLE_PASSWORD", "pw")
+    monkeypatch.setenv("DAWNPATROL_SOURCE_PIHOLE_EXTRA", "pi")
+    monkeypatch.setenv("DAWNPATROL_SOURCE_PIHOLE_PI_URL", "http://pi.example/api")
+    monkeypatch.setenv("DAWNPATROL_SOURCE_PIHOLE_PI_PASSWORD", "pw2")
+    ts = window.start.timestamp() + 3600
+
+    def handler(request):
+        host = request.url.host
+        if request.url.path.endswith("/auth"):
+            if host == "pi.example" and not second_auth_ok:
+                return httpx.Response(401, json={"session": {"valid": False}})
+            return httpx.Response(200, json={"session": {"sid": f"sid-{host}"}})
+        if request.url.path.endswith("/queries"):
+            client = "10.10.0.55" if host == "main.example" else "10.10.0.66"
+            body = {"recordsFiltered": 1,
+                    "queries": [{"id": 1, "time": ts, "domain": f"{host}.test",
+                                 "status": "FORWARDED", "client": {"ip": client}}]}
+            if host == "pi.example" and second_earliest is not None:
+                body["earliest_timestamp"] = second_earliest
+            return httpx.Response(200, json=body)
+        return httpx.Response(200, json={})
+
+    monkeypatch.setattr(pihole, "_client",
+                        lambda *a: httpx.Client(transport=httpx.MockTransport(handler)))
+
+
+def test_an_extra_pihole_is_collected_alongside_the_main_one(pihole, monkeypatch, window):
+    from dawnpatrol.models import Event
+
+    _two_piholes(pihole, monkeypatch, window=window)
+    ctx = _FakeCtx()
+    result = pihole.collect(window, ctx=ctx)
+
+    assert not result.errors
+    assert sorted(e.domain for e in result.events) == ["main.example.test", "pi.example.test"]
+    # Both servers used query id 1: the extra server's key carries its name, so
+    # neither event is dropped as a duplicate of the other.
+    assert result.unique_count == 2
+    assert result.reported_total == 2
+    main = next(e for e in result.events if e.domain == "main.example.test")
+    extra = next(e for e in result.events if e.domain == "pi.example.test")
+    # The main server's events are exactly as before the change.
+    assert main.dedup_key == Event.make_dedup_key("pihole_dns", 1)
+    assert main.raw == {}
+    assert extra.raw == {"resolver": "pi"}
+    assert ctx.devices.get("10.10.0.66") is not None
+
+
+def test_a_failing_extra_pihole_does_not_lose_the_main_ones_data(pihole, monkeypatch, window):
+    _two_piholes(pihole, monkeypatch, second_auth_ok=False, window=window)
+    result = pihole.collect(window, ctx=_FakeCtx())
+
+    assert [e.domain for e in result.events] == ["main.example.test"]
+    assert len(result.errors) == 1
+    assert result.errors[0].startswith("pi: authentication failed")
+
+
+def test_a_new_extra_pihole_does_not_shorten_the_window(pihole, monkeypatch, window):
+    """A Pi-hole set up an hour ago has an hour of history. The main server
+    still covers the whole window, so the result's window is not clamped; the
+    new server's short history is a note."""
+    recent = window.end.timestamp() - 3600
+    _two_piholes(pihole, monkeypatch, second_earliest=recent, window=window)
+    result = pihole.collect(window, ctx=_FakeCtx())
+
+    assert not result.clamped
+    assert any(n.startswith("pi: retention limit: 1.00h") for n in result.notes)
+
+
+def test_extra_pihole_names_must_be_env_safe(pihole, monkeypatch):
+    monkeypatch.setenv("DAWNPATROL_SOURCE_PIHOLE_EXTRA", "pi-hole")
+    with pytest.raises(ValueError, match="letters, digits and underscores"):
+        pihole.servers()
+
+
+def test_without_extras_there_is_only_the_main_pihole(pihole, monkeypatch):
+    monkeypatch.delenv("DAWNPATROL_SOURCE_PIHOLE_EXTRA", raising=False)
+    monkeypatch.setenv("DAWNPATROL_SOURCE_PIHOLE_URL", "http://main.example/api/")
+    servers = pihole.servers()
+    assert [(s.name, s.base_url) for s in servers] == [("", "http://main.example/api")]
 
 
 def test_device_directory_merges_across_sources_without_clobbering():
