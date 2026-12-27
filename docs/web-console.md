@@ -20,7 +20,8 @@ An optional browser view of DawnPatrol:
   run's status, start and finish times and duration, the model, its findings
   by severity, and its pipeline with each stage's duration; a stage the run
   never reached shows "not run", and the stage a failed run stopped at shows
-  as failed.
+  as failed. The run in progress is only marked "in progress" there; its
+  stages are in the live progress card above.
 - **Re-run analysis:** on every run's page (prominent when its analysis is
   missing), a button that runs the AI analysis again over that run's stored
   data and replaces its report. Email is off unless ticked. Progress shows on

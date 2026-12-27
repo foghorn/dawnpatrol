@@ -441,3 +441,24 @@ def test_runs_page_lists_run_history_with_pipelines(world, store, window):
     assert "1 medium" in page and "30m 00s" in page          # findings and a stage time
     assert "stage stage-failed" in page and "not run" in page
     assert "Started " in page and "finished " in page
+
+
+def test_the_run_in_progress_is_listed_without_a_second_pipeline(world, store, window,
+                                                                  monkeypatch):
+    """The live progress card already shows the stages; the history card for
+    that run only says it is in progress."""
+    import dawnpatrol.progress as progress_mod
+    store.finish_run(RUN, stages={"collect": 60.0})
+    live = "20261124T090000Z-live00"
+    store.start_run(live, 2, window.start, window)
+    tracker = progress_mod.RunProgress(world["settings"].data_dir, run_id=live, trigger="web")
+    tracker.__enter__()
+    try:
+        page = _client(world).get("/runs").text
+    finally:
+        tracker.__exit__(None, None, None)
+    card = page.split(f'href="/runs/{live}"', 1)[1].split("</article>", 1)[0]
+    assert "in progress" in card
+    assert "stages compact" not in card, "no second pipeline for the live run"
+    other = page.split(f'href="/runs/{RUN}"', 1)[1].split("</article>", 1)[0]
+    assert "stages compact" in other, "finished runs keep their pipeline"

@@ -179,7 +179,6 @@ def build_app(gateway: McpGateway, *, password: str = "", session_hours: int = 1
                           sources=[p["name"] for p in plugins if p.get("state") == "enabled"],
                           busy=request.query_params.get("busy"), history=history,
                           limit=limit, stage_view=stage_view,
-                          progress_stages=progress_stages,
                           sev_order=list(SEVERITY_ORDER))
 
     async def old_live(request: Request) -> Response:
@@ -427,11 +426,6 @@ def stage_view(run: dict[str, Any]) -> list[tuple[str, str, float | None]]:
     return out
 
 
-def progress_stages(progress: dict[str, Any]) -> list[tuple[str, str, float | None]]:
-    """(stage, state, seconds) from the live progress file."""
-    stages = progress.get("stages") or {}
-    return [(name, (stages.get(name) or {}).get("state", "pending"),
-             (stages.get(name) or {}).get("seconds")) for name in STAGES]
 
 
 def _span(start: Any, end: Any) -> str:
